@@ -60,6 +60,9 @@ import {
   DEFAULT_WINDOWS_PTY,
   DEFAULT_WINDOW_OPTIONS,
   PROFILE_PRESETS,
+  PROFILE_PRESET_KEYS,
+  PROFILE_PRESET_WIN32_EXECUTABLES,
+  type ProfilePresetKeys,
 } from "./terminal/profile-presets.js";
 import { Pseudoterminal } from "./terminal/pseudoterminal.js";
 
@@ -760,6 +763,72 @@ export namespace Settings {
       return Object.hasOwn(profiles, id) ? (profiles[id] ?? null) : null;
     }
     /**
+     * @param key a preset
+     * @returns a copy of the preset that remembers which preset it is, when
+     *   it runs a program
+     */
+    export function fromPreset(
+      key: ProfilePresetKeys[number],
+    ): DeepWritable<Profile> {
+      const value = cloneAsWritable<Profile>(PROFILE_PRESETS[key]);
+      return value.type === "external" || value.type === "integrated"
+        ? { ...value, preset: key }
+        : value;
+    }
+    /**
+     * @param profile a profile
+     * @param id the id it is stored under, if known
+     * @returns the preset the profile belongs to: its stored `preset`, else
+     *   its id. A key counts only if it names a preset of the profile's type.
+     */
+    export function presetOf(
+      profile: Profile,
+      id: string | null = null,
+    ): ProfilePresetKeys[number] | null {
+      const stored: unknown = "preset" in profile ? profile.preset : void 0;
+      for (const candidate of [stored, id]) {
+        if (
+          inSet(PROFILE_PRESET_KEYS, candidate) &&
+          PROFILE_PRESETS[candidate].type === profile.type
+        ) {
+          return candidate;
+        }
+      }
+      return null;
+    }
+    /**
+     * @param profile a profile that runs a program
+     * @param id the id it is stored under, if known
+     * @param current the platform of this device
+     * @returns what the executable reset restores: the executable of the
+     *   preset the profile belongs to, for the platform it targets, else the
+     *   type default
+     */
+    export function defaultExecutable(
+      profile: External | Integrated,
+      id: string | null,
+      current: Platform.All,
+    ): string {
+      const key = presetOf(profile, id);
+      if (key === null) {
+        return DEFAULTS[profile.type].executable;
+      }
+      // Of the profile's type (presetOf checks it), so it has an executable.
+      const preset: Profile = PROFILE_PRESETS[key];
+      if (preset.type !== "external" && preset.type !== "integrated") {
+        return DEFAULTS[profile.type].executable;
+      }
+      const { platforms } = profile,
+        win = platforms.win32 === true,
+        unix = platforms.darwin === true || platforms.linux === true,
+        // A profile for both or for neither follows this device.
+        windows = win === unix ? current === "win32" : win;
+      return (
+        (windows ? PROFILE_PRESET_WIN32_EXECUTABLES[key] : void 0) ??
+        preset.executable
+      );
+    }
+    /**
      * @param profiles the profiles, in their stored order
      * @param order ids in a device's order
      * @returns the profiles that `order` names, in its order, then the others
@@ -854,6 +923,8 @@ export namespace Settings {
       readonly args: readonly string[];
       readonly environment: readonly (readonly [string, string])[];
       readonly platforms: Platforms<Pseudoterminal.SupportedPlatforms[number]>;
+      /** Key of the preset the profile was made from; the executable reset reads it. */
+      readonly preset?: string;
     }
     export interface Integrated extends Base {
       readonly type: "integrated";
@@ -861,6 +932,8 @@ export namespace Settings {
       readonly args: readonly string[];
       readonly environment: readonly (readonly [string, string])[];
       readonly platforms: Platforms<Pseudoterminal.SupportedPlatforms[number]>;
+      /** Key of the preset the profile was made from; the executable reset reads it. */
+      readonly preset?: string;
       /**
        * Python that spawns the pseudoterminal: a command name or a path valid
        * on every platform the profile enables, since it syncs. On Windows an
@@ -880,7 +953,7 @@ export namespace Settings {
     export type Win32Backend = (typeof WIN32_BACKENDS)[number];
     export const DEFAULTS: {
       readonly [key in Type]: DeepRequired<
-        Omit<Typed<key>, "terminalOptions">
+        Omit<Typed<key>, "preset" | "terminalOptions">
       > &
         Typed<key>;
     } = deepFreeze({
@@ -1060,6 +1133,9 @@ export namespace Settings {
                   unc["platforms"] ?? {},
                   Pseudoterminal.SUPPORTED_PLATFORMS,
                 ),
+                ...(typeof unc["preset"] === "string"
+                  ? { preset: unc["preset"] }
+                  : {}),
                 restoreHistory: fixTyped(
                   DEFAULTS[type],
                   unc,
@@ -1100,6 +1176,9 @@ export namespace Settings {
                 ]),
                 name: fixTyped(DEFAULTS[type], unc, "name", ["string"]),
                 platforms,
+                ...(typeof unc["preset"] === "string"
+                  ? { preset: unc["preset"] }
+                  : {}),
                 // Released Windows-only presets stored python3. Writing
                 // win32Backend below makes this inheritance migration one-time.
                 pythonExecutable:

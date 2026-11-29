@@ -9,6 +9,7 @@ import { createServer } from "node:net";
 import {
   App,
   ButtonComponent,
+  ExtraButtonComponent,
   Setting,
   TextAreaComponent,
   TextComponent,
@@ -161,10 +162,12 @@ class PythonRow extends Setting {
   public override readonly nameEl = document.createElement("div");
   public override readonly descEl = document.createElement("div");
   public readonly buttons: ButtonComponent[] = [];
+  public readonly extraButtons: ExtraButtonComponent[] = [];
   public readonly texts: TextComponent[] = [];
   public readonly textAreas: TextAreaComponent[] = [];
   // UpdatableUI reconfigures the same controls on each render.
   public buttonIndex = 0;
+  public extraButtonIndex = 0;
   public textIndex = 0;
   public textAreaIndex = 0;
 
@@ -198,6 +201,19 @@ class PythonRow extends Setting {
       return button;
     });
     this.buttons[index] = button;
+    configure(button);
+    return this;
+  }
+
+  // The shared mock's ExtraButtonComponent runs its onClick callback when
+  // extraSettingsEl is clicked; tests press it with extraSettingsEl.click().
+  public override addExtraButton(
+    configure: (button: ExtraButtonComponent) => unknown,
+  ): this {
+    const index = this.extraButtonIndex++;
+    const button =
+      this.extraButtons[index] ?? new ExtraButtonComponent(this.settingEl);
+    this.extraButtons[index] = button;
     configure(button);
     return this;
   }
@@ -238,6 +254,7 @@ export function capturePythonRows(): ReadonlyMap<string, PythonRow> {
       },
       (row) => {
         row.buttonIndex = 0;
+        row.extraButtonIndex = 0;
         row.textIndex = 0;
         row.textAreaIndex = 0;
         configure(row);

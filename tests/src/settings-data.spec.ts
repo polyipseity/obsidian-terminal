@@ -6,7 +6,11 @@ import { Terminal } from "@xterm/xterm";
 import { describe, expect, it, vi } from "vitest";
 import { expectTypeOf } from "vitest";
 import { LocalSettings, Settings } from "../../src/settings-data.js";
-import { PROFILE_PRESETS } from "../../src/terminal/profile-presets.js";
+import { WINDOWS_CMD_PATH } from "../../src/magic.js";
+import {
+  PROFILE_PRESETS,
+  PROFILE_PRESET_KEYS,
+} from "../../src/terminal/profile-presets.js";
 import { inheritedPythonExecutable } from "../../src/terminal/win32-doctor.js";
 import released328 from "../fixtures/data-3.28.0.json" with { type: "json" };
 import released329 from "../fixtures/data-3.29.0.json" with { type: "json" };
@@ -2165,6 +2169,302 @@ describe("src/settings-data.ts", () => {
         expect(second.valid).toBe(true);
         expect(second.value).toEqual(first);
       }
+    });
+  });
+
+  describe("the preset a profile was made from", () => {
+    // An id that the profile list hands out; no preset has it.
+    const UUID = "3f2b8c1e-5d4a-4e6f-9a7b-1c2d3e4f5a6b",
+      PLATFORMS = ["darwin", "linux", "win32"] as const;
+
+    function runnable(
+      profile: Settings.Profile,
+    ): Settings.Profile.External | Settings.Profile.Integrated {
+      if (profile.type !== "external" && profile.type !== "integrated") {
+        throw new Error(`Not a profile that runs a program: ${profile.type}`);
+      }
+      return profile;
+    }
+
+    function enabledPlatform(
+      profile: Settings.Profile.External | Settings.Profile.Integrated,
+    ): (typeof PLATFORMS)[number] {
+      const platform = PLATFORMS.find((key) => profile.platforms[key] === true);
+      if (platform === void 0) throw new Error("No platform enabled");
+      return platform;
+    }
+
+    const RUNNABLE_KEYS = PROFILE_PRESET_KEYS.filter((key) => {
+        const { type } = PROFILE_PRESETS[key];
+        return type === "external" || type === "integrated";
+      }),
+      DEFAULT_KEYS = [
+        "darwinExternalDefault",
+        "darwinIntegratedDefault",
+        "linuxExternalDefault",
+        "linuxIntegratedDefault",
+        "win32ExternalDefault",
+        "win32IntegratedDefault",
+      ] as const;
+
+    it.each(RUNNABLE_KEYS)(
+      "resets a cleared %s to its own executable",
+      (key) => {
+        const preset = runnable(PROFILE_PRESETS[key]),
+          profile = {
+            ...runnable(Settings.Profile.fromPreset(key)),
+            executable: "",
+          },
+          reset = Settings.Profile.defaultExecutable(
+            profile,
+            UUID,
+            enabledPlatform(preset),
+          );
+        expect(reset).toBe(preset.executable);
+        expect(reset).not.toBe("");
+      },
+    );
+
+    it.each(DEFAULT_KEYS)(
+      "finds %s by its id when no preset is stored",
+      (key) => {
+        const preset = PROFILE_PRESETS[key],
+          profile = { ...preset, executable: "" };
+        expect(profile).not.toHaveProperty("preset");
+        expect(
+          Settings.Profile.defaultExecutable(
+            profile,
+            key,
+            enabledPlatform(preset),
+          ),
+        ).toBe(preset.executable);
+      },
+    );
+
+    it("restores cmd for the Windows default profiles", () => {
+      for (const key of [
+        "win32ExternalDefault",
+        "win32IntegratedDefault",
+      ] as const) {
+        expect(
+          Settings.Profile.defaultExecutable(
+            { ...PROFILE_PRESETS[key], executable: "" },
+            key,
+            "darwin",
+          ),
+        ).toBe(WINDOWS_CMD_PATH);
+      }
+    });
+
+    it("keeps the type default for a profile nothing identifies", () => {
+      expect(
+        Settings.Profile.defaultExecutable(
+          { ...PROFILE_PRESETS.bashIntegrated, executable: "" },
+          UUID,
+          "darwin",
+        ),
+      ).toBe("");
+      expect(
+        Settings.Profile.defaultExecutable(
+          { ...PROFILE_PRESETS.cmdExternal, executable: "" },
+          null,
+          "win32",
+        ),
+      ).toBe("");
+    });
+
+    it("ignores an id or preset of another type", () => {
+      expect(
+        Settings.Profile.defaultExecutable(
+          {
+            ...Settings.Profile.DEFAULTS.integrated,
+            platforms: { win32: true },
+          },
+          "win32ExternalDefault",
+          "win32",
+        ),
+      ).toBe("");
+      expect(
+        Settings.Profile.defaultExecutable(
+          { ...PROFILE_PRESETS.xtermExternal, preset: "bashIntegrated" },
+          UUID,
+          "linux",
+        ),
+      ).toBe("");
+      expect(
+        Settings.Profile.defaultExecutable(
+          { ...PROFILE_PRESETS.bashIntegrated, preset: "fishIntegrated" },
+          UUID,
+          "linux",
+        ),
+      ).toBe("");
+      expect(
+        Settings.Profile.presetOf(
+          { ...PROFILE_PRESETS.bashIntegrated, preset: "constructor" },
+          "__proto__",
+        ),
+      ).toBeNull();
+    });
+
+    it("prefers the stored preset over the id", () => {
+      const profile = {
+        ...PROFILE_PRESETS.win32IntegratedDefault,
+        executable: "",
+        preset: "powershellIntegrated",
+      };
+      expect(Settings.Profile.presetOf(profile, "win32IntegratedDefault")).toBe(
+        "powershellIntegrated",
+      );
+      expect(
+        Settings.Profile.defaultExecutable(
+          profile,
+          "win32IntegratedDefault",
+          "win32",
+        ),
+      ).toBe("powershell");
+    });
+
+    it.each([
+      ["Windows only", { win32: true }, "darwin", "bash"],
+      ["Windows only", { win32: true }, "linux", "bash"],
+      ["Windows only", { win32: true }, "win32", "bash"],
+      ["macOS and Linux", { darwin: true, linux: true }, "darwin", "/bin/bash"],
+      ["macOS and Linux", { darwin: true, linux: true }, "linux", "/bin/bash"],
+      ["macOS and Linux", { darwin: true, linux: true }, "win32", "/bin/bash"],
+      [
+        "all three",
+        { darwin: true, linux: true, win32: true },
+        "darwin",
+        "/bin/bash",
+      ],
+      [
+        "all three",
+        { darwin: true, linux: true, win32: true },
+        "linux",
+        "/bin/bash",
+      ],
+      [
+        "all three",
+        { darwin: true, linux: true, win32: true },
+        "win32",
+        "bash",
+      ],
+      [
+        "none",
+        { darwin: false, linux: false, win32: false },
+        "darwin",
+        "/bin/bash",
+      ],
+      [
+        "none",
+        { darwin: false, linux: false, win32: false },
+        "linux",
+        "/bin/bash",
+      ],
+      ["none", { darwin: false, linux: false, win32: false }, "win32", "bash"],
+    ] as const)(
+      "resets a Bash profile for %s (%j) on %s to %s",
+      (_label, platforms, current, expected) => {
+        const profile = {
+          ...runnable(Settings.Profile.fromPreset("bashIntegrated")),
+          executable: "",
+          platforms,
+        };
+        expect(Settings.Profile.defaultExecutable(profile, UUID, current)).toBe(
+          expected,
+        );
+      },
+    );
+
+    it("gives Git Bash its own path on Windows", () => {
+      expect(
+        Settings.Profile.defaultExecutable(
+          {
+            ...runnable(Settings.Profile.fromPreset("gitBashIntegrated")),
+            executable: "",
+          },
+          UUID,
+          "win32",
+        ),
+      ).toBe("C:\\Program Files\\Git\\bin\\bash.exe");
+    });
+
+    it("keeps a stored preset through Profile.fix and JSON", () => {
+      for (const key of ["cmdExternal", "bashIntegrated"] as const) {
+        const stored: unknown = JSON.parse(
+            JSON.stringify(Settings.Profile.fromPreset(key)),
+          ),
+          fixed = Settings.Profile.fix(stored);
+        expect(fixed.valid).toBe(true);
+        expect(fixed.value).toEqual(stored);
+        expect(fixed.value).toHaveProperty("preset", key);
+      }
+    });
+
+    it("keeps a profile without a preset valid and adds none", () => {
+      // 3.29.2 wrote the presets as they are, without `preset`.
+      for (const key of DEFAULT_KEYS) {
+        const fixed = Settings.Profile.fix(
+          JSON.parse(JSON.stringify(PROFILE_PRESETS[key])),
+        );
+        expect(fixed.valid).toBe(true);
+        expect("preset" in fixed.value).toBe(false);
+      }
+    });
+
+    it("keeps a preset id it does not know", () => {
+      const fixed = Settings.Profile.fix({
+        ...PROFILE_PRESETS.bashIntegrated,
+        preset: "fishIntegrated",
+      });
+      expect(fixed.valid).toBe(true);
+      expect(fixed.value).toHaveProperty("preset", "fishIntegrated");
+    });
+
+    it("drops a preset that is not a string", () => {
+      for (const preset of [42, null, { key: "bashIntegrated" }]) {
+        const fixed = Settings.Profile.fix({
+          ...PROFILE_PRESETS.cmdExternal,
+          preset,
+        });
+        expect(fixed.valid).toBe(false);
+        expect("preset" in fixed.value).toBe(false);
+      }
+    });
+
+    it("keeps bash on a Windows Bash profile", () => {
+      const profile = {
+          ...runnable(Settings.Profile.fromPreset("bashIntegrated")),
+          executable: "bash",
+          platforms: { win32: true },
+        },
+        fixed = Settings.fix(
+          JSON.parse(
+            JSON.stringify({
+              ...Settings.fix(Settings.DEFAULT).value,
+              profiles: { [UUID]: profile },
+            }),
+          ),
+        );
+      expect(fixed.valid).toBe(true);
+      expect(fixed.value.profiles[UUID]).toEqual(profile);
+      expect(fixed.value.profiles[UUID]).toHaveProperty("executable", "bash");
+    });
+
+    it("fromPreset stores the key only on profiles that run a program", () => {
+      expect("preset" in Settings.Profile.fromPreset("empty")).toBe(false);
+      expect("preset" in Settings.Profile.fromPreset("developerConsole")).toBe(
+        false,
+      );
+      expect(Settings.Profile.fromPreset("cmdExternal")).toEqual({
+        ...PROFILE_PRESETS.cmdExternal,
+        preset: "cmdExternal",
+      });
+      // A copy: changing it leaves the preset as it is.
+      const copy = Settings.Profile.fromPreset("bashIntegrated");
+      if (copy.type !== "integrated") throw new Error(copy.type);
+      copy.args.push("-x");
+      expect(PROFILE_PRESETS.bashIntegrated.args).toEqual(["--login"]);
     });
   });
 
