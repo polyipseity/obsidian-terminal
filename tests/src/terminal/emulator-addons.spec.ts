@@ -6089,6 +6089,30 @@ describe("FollowThemeAddon", () => {
   }
 
   /**
+   * Makes the main window compute a `background-color: var(…)` whose
+   * variable is unset as Chromium does, transparent; happy-dom gives `""`.
+   * This is how the addon resolves a variable that is not set.
+   */
+  function computeUnsetVariablesAsChromium(): void {
+    const original = window.getComputedStyle.bind(window);
+    vi.spyOn(window, "getComputedStyle").mockImplementation(
+      (element, pseudo) => {
+        const style = original(element, pseudo);
+        return element instanceof HTMLElement &&
+          element.style.backgroundColor.startsWith("var(") &&
+          style.backgroundColor === ""
+          ? new Proxy(style, {
+              get: (styles, key): unknown =>
+                key === "backgroundColor"
+                  ? "rgba(0, 0, 0, 0)"
+                  : Reflect.get(styles, key, styles),
+            })
+          : style;
+      },
+    );
+  }
+
+  /**
    * Makes the main window report `raw` as the computed background of
    * `target`, as a browser that serialises it so would; every other element
    * and property reads as before.
@@ -6320,13 +6344,29 @@ describe("FollowThemeAddon", () => {
 
   it("writes nothing while the window's stylesheets have not loaded", () => {
     // Before `app.css` applies, no pane is painted and the variables are
-    // unset: Chromium resolves the background to transparent, and there is
-    // no foreground either.
-    setVariables(document.body, { "--background-primary": "rgba(0, 0, 0, 0)" });
+    // unset: Chromium resolves the background to transparent.
+    document.body.style.removeProperty("--background-primary");
     document.body.style.removeProperty("--text-normal");
+    computeUnsetVariablesAsChromium();
     const bed = createBed(terminalElement(pane("").content));
 
     expect(bed.terminal.options.theme).toEqual({});
+  });
+
+  it("writes nothing while the background variable is unset, even with a foreground", () => {
+    // A theme's `<style>` applies at once and may set the foreground, while
+    // the background variable still waits for `app.css`.
+    document.body.style.removeProperty("--background-primary");
+    computeUnsetVariablesAsChromium();
+    const bed = createBed(terminalElement(pane("").content));
+
+    expect(bed.terminal.options.theme).toEqual({});
+
+    setVariables(document.body, { "--background-primary": PRIMARY });
+    bed.fire("layout-change");
+
+    expect(bed.terminal.options.theme?.background).toBe(PRIMARY);
+    expect(bed.terminal.options.theme?.foreground).toBe(TEXT);
   });
 
   it("writes a transparent background a theme sets, as before", () => {
@@ -6393,8 +6433,8 @@ describe("FollowThemeAddon", () => {
     const element = terminalElement(pane(PANE).content),
       bed = createBed(element),
       to = pane("");
-    setVariables(document.body, { "--background-primary": "rgba(0, 0, 0, 0)" });
-    document.body.style.removeProperty("--text-normal");
+    document.body.style.removeProperty("--background-primary");
+    computeUnsetVariablesAsChromium();
     to.content.appendChild(element);
     bed.fire("layout-change");
 
