@@ -20,6 +20,23 @@ declare module "obsidian" {
     readonly [PRIVATE_KEY]?: $SuggestModal;
   }
 }
+
+declare global {
+  // In Obsidian's public typings (1.4.11) but absent from `@polyipseity/obsidian`
+  // 1.8.7, which `tsconfig.json` maps `obsidian` to.
+  interface HTMLElement {
+    /**
+     * @param listener - the callback to call when this node is inserted into the DOM.
+     * @param once - if true, this will only fire once and then unhook itself.
+     * @returns destroy - a function to remove the event handler to avoid memory leaks.
+     */
+    onNodeInserted(
+      this: HTMLElement,
+      listener: () => unknown,
+      once?: boolean,
+    ): () => void;
+  }
+}
 import type {} from "obsidian";
 
 declare const PRIVATE_KEY: unique symbol;
