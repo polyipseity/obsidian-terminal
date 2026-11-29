@@ -773,7 +773,37 @@ export class SettingTab extends AdvancedSettingTab<Settings> {
             ),
           );
       })
-      .newSetting(containerEl, this.tabStatusSetting());
+      .newSetting(containerEl, this.tabStatusSetting())
+      .newSetting(containerEl, (setting) => {
+        setting
+          .setName(i18n.t("settings.program-icon"))
+          .setDesc(i18n.t("settings.program-icon-description"))
+          .addToggle(
+            linkSetting(
+              () => settings.value.showProgramIcon,
+              async (value) =>
+                settings.mutate((settingsM) => {
+                  settingsM.showProgramIcon = value;
+                }),
+              () => {
+                this.postMutate();
+              },
+            ),
+          )
+          .addExtraButton(
+            resetButton(
+              i18n.t("asset:settings.program-icon-icon"),
+              i18n.t("settings.reset"),
+              async () =>
+                settings.mutate((settingsM) => {
+                  settingsM.showProgramIcon = Settings.DEFAULT.showProgramIcon;
+                }),
+              () => {
+                this.postMutate();
+              },
+            ),
+          );
+      });
     this.newNoticeTimeoutWidget(Settings.DEFAULT);
     this.newSectionWidget(() => i18n.t("settings.advanced"));
     ui.newSetting(containerEl, (setting) => {

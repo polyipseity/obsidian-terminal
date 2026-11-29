@@ -344,6 +344,8 @@ export const PROFILE_PROPERTIES: {
         environment,
         executable,
         pythonExecutable: spawnPythonExecutable,
+        // Read at spawn: a terminal started with it off stays as it was.
+        reportForegroundProgram: context.settings.value.showProgramIcon,
         conPtyPoolGeneration,
         conPtyRuntimeUnavailable: () =>
           isConPtyRuntimeUnavailable(

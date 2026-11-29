@@ -39,6 +39,10 @@ import {
 } from "../../../src/terminal/tab-status.js";
 import { describe, expect, it } from "vitest";
 import { dirname, join } from "node:path";
+import {
+  composeProgramIcon,
+  programIconFaceCorner,
+} from "../../../src/terminal/tab-program-icons.js";
 import { TAB_SKINS } from "../../../src/terminal/tab-skins.js";
 import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
@@ -241,6 +245,16 @@ const TAB_ICON = readXml(composeTabIcon()),
   ICONS = [
     ["bezel", TAB_ICON],
     ["tile", TILE_ICON],
+  ] as const,
+  /**
+   * Two icons of a program's logo (`tab-program-icons.ts`), one of each fit:
+   * a logo with a ground of its own that fills the face (Amp's), and a mark
+   * that stands on it (OpenAI's). Their own tests are in
+   * `tab-program-icons.spec.ts`; here the stylesheet is asked about them.
+   */
+  PROGRAM_ICONS = [
+    ["cover", readXml(composeProgramIcon("amp"))],
+    ["mark", readXml(composeProgramIcon("openai"))],
   ] as const;
 
 /** The tab icon, as a tree. */
@@ -593,11 +607,12 @@ function simplesOf({ compounds }: Complex): readonly Simple[] {
 /** A terminal tab header with an icon on it. */
 interface Scene {
   /**
-   * Which icon is drawn: the one with the marks (`bezel`), or the rounded
+   * Which icon is drawn: the one with the marks (`bezel`), the rounded
    * square of Program status None and the ribbon (`tile`), which no rule of
-   * a status reaches.
+   * a status reaches, or a program's logo on its tile with the marks
+   * (`PROGRAM_ICONS`: `cover` or `mark`).
    */
-  readonly icon: "bezel" | "tile";
+  readonly icon: "bezel" | "tile" | (typeof PROGRAM_ICONS)[number][0];
   /** `null`: the program has reported nothing, so no status is written. */
   readonly status: TabStatusDisplay | null;
   /** `null`: Program status None, under which no motion is written. */
@@ -684,7 +699,15 @@ function view(over: Partial<Scene> = {}): View {
       ...(scene.pop === null ? {} : { [TAB_STATUS_ATTRIBUTES.pop]: scene.pop }),
       ...(scene.title ? { [TAB_STATUS_ATTRIBUTES.title]: "" } : {}),
     },
-    icon = scene.icon === "bezel" ? TAB_ICON : TILE_ICON,
+    icon =
+      scene.icon === "bezel"
+        ? TAB_ICON
+        : scene.icon === "tile"
+          ? TILE_ICON
+          : one(
+              PROGRAM_ICONS.filter(([kind]) => kind === scene.icon),
+              scene.icon,
+            )[1],
     /** On the title and on everything around it, where the pointer is. */
     pointed: Readonly<Record<string, string>> = scene.pointer
       ? { [POINTER]: "" }
@@ -1928,7 +1951,7 @@ describe("tab-status.css", () => {
           .flatMap((simple) => (simple.kind === "class" ? [simple.name] : [])),
       ),
       inIcons = new Set(
-        ICONS.flatMap(([, root]) =>
+        [...ICONS, ...PROGRAM_ICONS].flatMap(([, root]) =>
           within([root]).flatMap((chain) => [...subject(chain).classes]),
         ),
       ),
@@ -2418,18 +2441,50 @@ describe("tab-status.css", () => {
       }
     });
 
-    it("is never cut: no rule clips or masks anything, and the icon cuts nothing itself", () => {
-      expect(
-        READ.filter((rule) =>
-          [...rule.declarations.keys()].some((property) =>
-            /^(?:clip|clip-path|mask(?:-.+)?)$/u.test(property),
-          ),
+    it("is never cut: the only clip is the rounding of a logo that fills the face, to the face's corners", () => {
+      const cutting = READ.filter((rule) =>
+        [...rule.declarations.keys()].some((property) =>
+          /^(?:clip|clip-path|mask(?:-.+)?)$/u.test(property),
         ),
-      ).toEqual([]);
+      );
+      expect(cutting).toHaveLength(1);
       expect(
         sheet.rules.filter((rule) => /clip|mask/u.test(rule.body)),
-      ).toEqual([]);
-      for (const source of [composeTabIcon(), composeTileIcon()]) {
+      ).toHaveLength(1);
+      // The tile's radius less its border, in units, as the icon writes numbers.
+      expect([...(cutting[0]?.declarations ?? [])]).toEqual([
+        [
+          "clip-path",
+          `inset(0 round ${String(Math.round(programIconFaceCorner() * 100) / 100)}px)`,
+        ],
+      ]);
+      // It reaches such a logo and nothing else, whatever the tab says.
+      for (const icon of [
+        "bezel",
+        "tile",
+        ...PROGRAM_ICONS.map(([kind]) => kind),
+      ] as const) {
+        for (const status of [null, ...STATUSES]) {
+          for (const motion of MOTIONS) {
+            const on = view({ icon, motion, status }),
+              cut = within(on.icon)
+                .filter(
+                  (chain) => declared(on, chain, "clip-path") !== undefined,
+                )
+                .map((chain) => subject(chain).attributes.get("class"));
+            expect(cut, `${icon} ${String(status)}`).toEqual(
+              icon === "cover" ? ["tts-face tts-face-icon"] : [],
+            );
+          }
+        }
+      }
+      // Nor does an icon cut itself.
+      for (const source of [
+        composeTabIcon(),
+        composeTileIcon(),
+        composeProgramIcon("amp"),
+        composeProgramIcon("openai"),
+      ]) {
         expect(source).not.toMatch(/clip-path|mask/u);
       }
     });
@@ -2442,6 +2497,76 @@ describe("tab-status.css", () => {
         expect(source).not.toMatch(/stroke-dash|pathLength/u);
       }
     });
+  });
+
+  describe("a program's logo on its tile", () => {
+    const LOGOS = PROGRAM_ICONS.map(([kind]) => kind),
+      /** What the stylesheet does to the tile and the marks of an icon. */
+      look = (on: View) => ({
+        glow: parts(on.icon, "tts-skin").map((tile) => [
+          declared(on, tile, "filter"),
+          inherited(on, tile, "--tts-glow"),
+        ]),
+        marks: showing(on),
+        shadow: shown(on, one(parts(on.icon, "tts-skin-drop"), "shadow")),
+        tiles: parts(on.icon, "tts-skin")
+          .filter((chain) => shown(on, chain))
+          .map((chain) => subject(chain).attributes.get("class")),
+      });
+
+    it.each(LOGOS)(
+      "shows the same marks, glow, shadow and tile image as the terminal's tile, in every state and theme: %s",
+      (icon) => {
+        for (const light of [false, true]) {
+          for (const motion of MOTIONS) {
+            for (const status of [null, ...STATUSES]) {
+              const label = `${String(light)} ${String(motion)} ${String(status)}`;
+              expect(
+                look(view({ icon, light, motion, status })),
+                label,
+              ).toEqual(look(view({ light, motion, status })));
+            }
+          }
+        }
+      },
+    );
+
+    it.each(LOGOS)(
+      "leaves the logo as it is, at its place and size, whatever the tab says: %s",
+      (icon) => {
+        for (const status of [null, ...STATUSES]) {
+          for (const motion of MOTIONS) {
+            const on = view({ icon, motion, pointer: true, status }),
+              logo = one(parts(on.icon, "tts-face"), "logo");
+            expect(shown(on, logo)).toBe(true);
+            for (const property of [
+              "display",
+              "fill",
+              "filter",
+              "opacity",
+              "stroke",
+              "transform",
+            ]) {
+              expect(
+                declared(on, logo, property),
+                `${String(status)} ${property}`,
+              ).toBeUndefined();
+            }
+          }
+        }
+      },
+    );
+
+    it.each(LOGOS)(
+      "has no prompt and no light on its face, so neither the prompt's green nor the pointer's light reaches it: %s",
+      (icon) => {
+        const on = view({ icon, pointer: true, status: "working" });
+        expect(parts(on.icon, "tts-ink")).toHaveLength(0);
+        expect(parts(on.icon, "tts-skin-lift")).toHaveLength(0);
+        expect(subject(on.icon).classes.has("tts-set-bezel")).toBe(false);
+        expect(inherited(on, on.icon, "--tts-prompt")).toBeUndefined();
+      },
+    );
   });
 
   describe("the light on the face", () => {

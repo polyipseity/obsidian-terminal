@@ -597,7 +597,8 @@ describe("the first start of this version over what 3.29.0 saved", () => {
 
       expect(errors).not.toHaveBeenCalled();
       // data.json: everything as 3.29.0 saved it, plus the two palette keys
-      // after the user's keymappings and the version that offered them.
+      // after the user's keymappings and the version that offered them, and
+      // Program icon, which 3.29.0 did not have, on.
       expect(vlt.data).toStrictEqual({
         ...released329,
         keymappingDefaultsVersion: 1,
@@ -606,6 +607,7 @@ describe("the first start of this version over what 3.29.0 saved", () => {
           WINDOWS_PALETTE,
           MACOS_PALETTE,
         ],
+        showProgramIcon: true,
       });
       expect(Object.keys((vlt.data as Json)["profiles"] as Json)).toStrictEqual(
         Object.keys(released329.profiles),

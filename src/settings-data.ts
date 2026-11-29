@@ -156,6 +156,12 @@ export interface Settings extends PluginContext.Settings {
 
   /** Program status on terminal tabs (OSC 7501): off, still, or animated. */
   readonly tabStatus: Settings.TabStatus;
+  /**
+   * Show the logo of the program in a terminal's foreground on its tab, for
+   * the programs the plugin has a logo for. Read when a terminal starts:
+   * detection runs only in terminals opened while it is on.
+   */
+  readonly showProgramIcon: boolean;
 
   /** Experimental features the user turned on. A missing key is off. */
   readonly experiments: ExperimentFlags;
@@ -375,6 +381,7 @@ export namespace Settings {
     openChangelogOnUpdate: true,
     showTerminalTabPrefix: false,
     tabStatus: "animated",
+    showProgramIcon: true,
     pinNewInstance: true,
     preferredRenderer: "webgl",
     prewarmConPty: true,
@@ -1930,6 +1937,7 @@ export namespace Settings {
         "boolean",
       ]),
       tabStatus: fixTabStatus(self0),
+      showProgramIcon: fixTyped(DEFAULT, unc, "showProgramIcon", ["boolean"]),
       interceptKeysWhenFocused: fixTyped(
         DEFAULT,
         unc,

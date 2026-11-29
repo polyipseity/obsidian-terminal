@@ -32,6 +32,7 @@ import {
   Setting,
   View,
   WorkspaceLeaf,
+  getIcon as registeredIcon,
   setIcon,
 } from "obsidian";
 import { Terminal } from "@xterm/xterm";
@@ -43,7 +44,7 @@ import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { PluginLocales } from "../../../assets/locales.js";
 import type { TerminalPlugin } from "../../../src/main.js";
 import { TERMINAL_CONPTY_HOST_EXIT_WAIT } from "../../../src/magic.js";
-import { tabIconId } from "../../../src/icons.js";
+import { ensureProgramIcon, tabIconId } from "../../../src/icons.js";
 import { Settings } from "../../../src/settings-data.js";
 import { ProgramStatusAddon } from "../../../src/terminal/emulator-addons.js";
 import * as environment from "../../../src/terminal/environment.js";
@@ -52,6 +53,14 @@ import * as profileProperties from "../../../src/terminal/profile-properties.js"
 import { PROFILE_PRESETS } from "../../../src/terminal/profile-presets.js";
 import released328 from "../../fixtures/data-3.28.0.json" with { type: "json" };
 import { DETECTION_REPLY } from "../../../src/terminal/program-status.js";
+import type {
+  ForegroundProgram,
+  ForegroundProgramListener,
+} from "../../../src/terminal/foreground-program.js";
+import {
+  PROGRAM_FACE_DWELL_MILLISECONDS,
+  PROGRAM_NAME_PROMPT_MILLISECONDS,
+} from "../../../src/terminal/program-face.js";
 import { TabStatusPresenter } from "../../../src/terminal/tab-status.js";
 import {
   CONPTY_READY_TIMEOUT_MS,
@@ -200,6 +209,8 @@ function makeTerminalContext(overrides: Partial<Settings> = {}) {
       onChangeLanguage: { listen: vi.fn(() => vi.fn()) },
     },
     statusBarHider: { hide: vi.fn(() => vi.fn()), update: vi.fn() },
+    // What the plugin takes back as it unloads, as a program's logo.
+    register: vi.fn(),
   } as unknown as TerminalPlugin;
   const { workspace } = app;
   const next = makeTerminalLeaf(context).leaf;
@@ -4589,12 +4600,56 @@ describe("program status on the tab", () => {
    * tab header, and an emulator whose parser keeps what is registered on it.
    * Everything a test asserts about is watched from before the view opens.
    */
-  async function openTerminal(tabStatus: Settings.TabStatus = "none") {
-    const { context, workspace } = makeTerminalContext({ tabStatus }),
-      { leaf, view } = makeTerminalLeaf(context),
+  async function openTerminal(
+    tabStatus: Settings.TabStatus = "none",
+    {
+      made = makeTerminalContext({ tabStatus }),
+      settings = {},
+    }: {
+      /** The plugin to open it in, for several terminals of one plugin. */
+      readonly made?: ReturnType<typeof makeTerminalContext>;
+      readonly settings?: Partial<Settings>;
+    } = {},
+  ) {
+    const { context, workspace } = made;
+    Object.assign(context.settings, {
+      value: { ...context.settings.value, tabStatus, ...settings },
+    });
+    const { leaf, view } = makeTerminalLeaf(context),
       header = document.createElement("div"),
+      /** Whether each icon Obsidian drew was registered when it drew it. */
+      registeredWhenDrawn: boolean[] = [],
       // As Obsidian does: it draws the icon the view names.
-      updateHeader = vi.fn<() => string>(() => view.getIcon()),
+      updateHeader = vi.fn<() => string>(() => {
+        const id = view.getIcon();
+        registeredWhenDrawn.push(registeredIcon(id) !== null);
+        return id;
+      }),
+      /** Who hears the program in the terminal's foreground, as the PTY host reports it. */
+      foregroundListeners = new Set<ForegroundProgramListener>(),
+      // Mutable: the host's last line, the shell's too, kept with no listener
+      // as `UnixPseudoterminal` keeps it.
+      foreground: { last: ForegroundProgram | null } = { last: null },
+      // Mutable: a test that sets `on` has a new listener hear that line, as
+      // `UnixPseudoterminal` does. Off by default: the restart test shares
+      // the listeners of two terminals.
+      replay: { on: boolean } = { on: false },
+      onForegroundProgram = vi.fn((listener: ForegroundProgramListener) => {
+        foregroundListeners.add(listener);
+        if (replay.on && foreground.last !== null) {
+          listener(foreground.last);
+        }
+        return vi.fn(() => {
+          foregroundListeners.delete(listener);
+        });
+      }),
+      /** The PTY host reports `program` as in the foreground. */
+      report = (program: ForegroundProgram): void => {
+        foreground.last = program;
+        for (const listener of [...foregroundListeners]) {
+          listener(program);
+        }
+      },
       /** The icons the tab was drawn with, since the last `mockClear`. */
       drawn = (): readonly string[] =>
         updateHeader.mock.results.flatMap((result) =>
@@ -4677,6 +4732,7 @@ describe("program status on the tab", () => {
           pseudoterminal: Promise.resolve({
             ...pseudoterminal(),
             onExit: exit.promise,
+            onForegroundProgram,
           }),
           reopen: vi.fn(),
           resize: vi.fn().mockResolvedValue(undefined),
@@ -4684,6 +4740,7 @@ describe("program status on the tab", () => {
         } as unknown as TerminalView.EMULATOR;
       },
     );
+    vi.mocked(TerminalView.EMULATOR).mockClear();
 
     await view["onOpen"]();
     view["startEmulator"](false);
@@ -4693,7 +4750,19 @@ describe("program status on the tab", () => {
     return {
       closing,
       context,
+      /** The PTY host reports this argv as the foreground program's. */
+      detect: (...argv: string[]): void => {
+        report({ argv });
+      },
+      /** The same, with the number the host gives the process group. */
+      detectIn: (group: number, ...argv: string[]): void => {
+        report({ argv, group });
+      },
       drawn,
+      foregroundListeners,
+      made,
+      onForegroundProgram,
+      registeredWhenDrawn,
       exit,
       follow,
       header,
@@ -4718,6 +4787,7 @@ describe("program status on the tab", () => {
       parser,
       registered,
       registerEvent,
+      replay,
       /**
        * What the feature has done and left behind. Asked the same way in
        * every state, so that "nothing" under None is measured with what
@@ -4828,10 +4898,11 @@ describe("program status on the tab", () => {
     async (tabStatus) => {
       const { header, osc, state, terminal } = await openTerminal(tabStatus);
       expect(state()).toEqual(SHOWING);
-      // It is told where to report, and nothing else: it has no switch.
+      // It is told where to report changes, prompts, repeats and reports as
+      // they are parsed, and nothing else: it has no switch.
       expect(
         Object.keys(vi.mocked(ProgramStatusAddon).mock.calls[0]?.[0] ?? {}),
-      ).toEqual(["onChange"]);
+      ).toEqual(["onChange", "onPrompt", "onRepeat", "onReport"]);
       expect(header.getAttribute("data-terminal-size")).toBe("21");
       expect(header.getAttribute("data-terminal-motion")).toBe(tabStatus);
 
@@ -5165,6 +5236,580 @@ describe("program status on the tab", () => {
     expect(other.requestAnimationFrame).toHaveBeenCalledOnce();
     expect(frames.size).toBe(0);
   });
+  describe("the program's logo", () => {
+    const DWELL = PROGRAM_FACE_DWELL_MILLISECONDS,
+      WAIT = PROGRAM_NAME_PROMPT_MILLISECONDS,
+      CLAUDE = "terminal:tab-app-claude",
+      LAZYGIT = "terminal:tab-app-lazygit",
+      SECRET = "hunter2-secret";
+
+    /** A terminal with Program icon on or off, on the fake timers of the dwell. */
+    async function openWithLogo(
+      tabStatus: Settings.TabStatus = "still",
+      showProgramIcon = true,
+      made?: ReturnType<typeof makeTerminalContext>,
+    ) {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const opened = await openTerminal(tabStatus, {
+        ...(made === undefined ? {} : { made }),
+        settings: { showProgramIcon },
+      });
+      return opened;
+    }
+
+    /** What `addIcon` was asked to register, by id. */
+    const addedIds = (add: {
+      readonly mock: { readonly calls: readonly (readonly unknown[])[] };
+    }): readonly unknown[] => add.mock.calls.map((call) => call[0]);
+
+    it.each([false, true])(
+      "with Program icon %s: off is the terminal's icon and nothing of the feature, on is the program's logo",
+      async (on) => {
+        const add = vi.spyOn(library, "addIcon"),
+          { detect, onForegroundProgram, osc, view } = await openWithLogo(
+            "still",
+            on,
+          );
+        detect("lazygit");
+        vi.advanceTimersByTime(DWELL);
+        expect(view.getIcon()).toBe(on ? LAZYGIT : BEZEL_ICON);
+        osc(7501, "state=working:app=claude");
+        runFrames();
+        expect(view.getIcon()).toBe(on ? CLAUDE : BEZEL_ICON);
+        if (on) {
+          expect(onForegroundProgram).toHaveBeenCalledOnce();
+          expect(addedIds(add)).toEqual([LAZYGIT, CLAUDE]);
+        } else {
+          // Not asked, not drawn, not waited for.
+          expect(onForegroundProgram).not.toHaveBeenCalled();
+          expect(add).not.toHaveBeenCalled();
+          expect(vi.getTimerCount()).toBe(0);
+        }
+      },
+    );
+
+    it("shows a detected program only after the dwell, and the terminal's icon again at once when the shell is back", async () => {
+      const { detect, drawn, updateHeader, view } = await openWithLogo();
+      updateHeader.mockClear();
+      detect("node", "/opt/homebrew/bin/codex");
+      vi.advanceTimersByTime(DWELL - 1);
+      expect(view.getIcon()).toBe(BEZEL_ICON);
+      expect(updateHeader).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(drawn()).toEqual(["terminal:tab-app-openai"]);
+      detect();
+      expect(drawn()).toEqual(["terminal:tab-app-openai", BEZEL_ICON]);
+    });
+
+    it("never changes the tab for a short or an unknown program", async () => {
+      const { detect, updateHeader, view } = await openWithLogo();
+      updateHeader.mockClear();
+      for (const argv of [["ls"], ["git", "status"], ["sleep", "0.1"]]) {
+        detect(...argv);
+        vi.advanceTimersByTime(DWELL * 4);
+        detect();
+      }
+      detect("lazygit");
+      vi.advanceTimersByTime(DWELL - 50);
+      detect();
+      vi.runAllTimers();
+      expect(updateHeader).not.toHaveBeenCalled();
+      expect(view.getIcon()).toBe(BEZEL_ICON);
+    });
+
+    it("registers a logo before Obsidian draws it, and draws the terminal's icon when it cannot be registered", async () => {
+      const add = vi.spyOn(library, "addIcon"),
+        error = vi.spyOn(self.console, "error").mockImplementation(() => {}),
+        { detect, drawn, registeredWhenDrawn, updateHeader, view } =
+          await openWithLogo();
+      updateHeader.mockClear();
+      registeredWhenDrawn.splice(0);
+      detect("claude");
+      vi.advanceTimersByTime(DWELL);
+      expect(drawn()).toEqual([CLAUDE]);
+      expect(registeredWhenDrawn).toEqual([true]);
+      expect(add).toHaveBeenCalledOnce();
+
+      add.mockImplementationOnce(() => {
+        throw new TypeError("not XML");
+      });
+      detect("lazygit");
+      vi.advanceTimersByTime(DWELL);
+      expect(view.getIcon()).toBe(BEZEL_ICON);
+      expect(drawn().at(-1)).toBe(BEZEL_ICON);
+      expect(error).toHaveBeenCalledOnce();
+    });
+
+    it("lets what a program names itself by win over the program detected", async () => {
+      const { detect, osc, view } = await openWithLogo();
+      detect("tmux");
+      vi.advanceTimersByTime(DWELL);
+      expect(view.getIcon()).toBe("terminal:tab-app-tmux");
+      osc(7501, "state=working:app=claude");
+      runFrames();
+      expect(view.getIcon()).toBe(CLAUDE);
+      osc(7501, "state=working:app=nope");
+      runFrames();
+      expect(view.getIcon()).toBe("terminal:tab-app-tmux");
+    });
+
+    it("shows a detected program's logo under Program status None too, with no status on the header", async () => {
+      const add = vi.spyOn(library, "addIcon"),
+        { detect, header, osc, view } = await openWithLogo("none");
+      detect("claude");
+      vi.advanceTimersByTime(DWELL);
+      expect(view.getIcon()).toBe(CLAUDE);
+      expect(add.mock.calls[0]?.[1]).toContain('class="tts tts-set-face"');
+      expect(header.getAttributeNames()).toEqual(["data-terminal-size"]);
+      // A program's own name is not heard under None.
+      expect(osc(7501, "state=working:app=openai")).toEqual([]);
+      expect(view.getIcon()).toBe(CLAUDE);
+    });
+
+    it("goes back to the terminal's icon when the program exits, and stays there for a status kept after it", async () => {
+      const { exit, osc, view } = await openWithLogo();
+      osc(7501, "state=done:app=claude");
+      runFrames();
+      expect(view.getIcon()).toBe(CLAUDE);
+      exit.resolve(0);
+      await tick();
+      runFrames();
+      expect(view.getIcon()).toBe(BEZEL_ICON);
+      // The finished record stays, and frames come; a late word too.
+      osc(7501, "state=done:app=claude");
+      runFrames();
+      expect(view.getIcon()).toBe(BEZEL_ICON);
+    });
+
+    it("never shows a name whose status is announced after the shell's line", async () => {
+      const { detect, osc, view } = await openWithLogo();
+      // The program's last word and its exit come in one frame.
+      osc(7501, "state=done:app=claude");
+      detect();
+      runFrames();
+      expect(view.getIcon()).toBe(BEZEL_ICON);
+    });
+
+    it("drops the name when its program's group leaves, though its Done stays", async () => {
+      const { detect, detectIn, osc, view } = await openWithLogo();
+      detectIn(1, "node", "./my-agent.js");
+      vi.advanceTimersByTime(DWELL);
+      osc(7501, "state=working:app=claude");
+      runFrames();
+      expect(view.getIcon()).toBe(CLAUDE);
+      osc(7501, "state=done:app=claude");
+      detect();
+      runFrames();
+      expect(view.getIcon()).toBe(BEZEL_ICON);
+      // A nested shell, then a new program that does not name itself.
+      detectIn(2, "bash", "--norc");
+      osc(7501, "state=done:app=claude");
+      runFrames();
+      expect(view.getIcon()).toBe(BEZEL_ICON);
+      detectIn(3, "htop");
+      vi.advanceTimersByTime(DWELL);
+      expect(view.getIcon()).toBe("terminal:tab-app-htop");
+    });
+
+    it("shows the name again when the job comes back with fg, a prompt between", async () => {
+      const { detect, detectIn, osc, view } = await openWithLogo();
+      detectIn(1, "node", "./my-agent.js");
+      // Done: an agent's resting state, which a prompt keeps.
+      osc(7501, "state=done:app=claude");
+      runFrames();
+      expect(view.getIcon()).toBe(CLAUDE);
+      // Ctrl-Z: the shell is back and marks its prompt.
+      detect();
+      osc(133, "A");
+      runFrames();
+      expect(view.getIcon()).toBe(BEZEL_ICON);
+      detectIn(1, "node", "./my-agent.js");
+      expect(view.getIcon()).toBe(CLAUDE);
+    });
+
+    it("drops the name at the shell's next prompt where the host never reports, and keeps it dropped when Program icon comes back", async () => {
+      const { context, osc, view } = await openWithLogo();
+      osc(7501, "state=done:app=claude");
+      runFrames();
+      expect(view.getIcon()).toBe(CLAUDE);
+      osc(133, "A");
+      runFrames();
+      expect(view.getIcon()).toBe(BEZEL_ICON);
+      mutateSettings(context, { showProgramIcon: false });
+      mutateSettings(context, { showProgramIcon: true });
+      expect(view.getIcon()).toBe(BEZEL_ICON);
+    });
+
+    it("gives a status announced after the next group's line to the group it was said under", async () => {
+      // REVIEWPROBE-1: `agent; sleep 100`, with the agent's Done flushed late.
+      const { detectIn, osc, view } = await openWithLogo();
+      detectIn(1, "node", "./my-agent.js");
+      vi.advanceTimersByTime(DWELL);
+      osc(7501, "state=working:app=claude");
+      runFrames();
+      expect(view.getIcon()).toBe(CLAUDE);
+      // No frame runs between them, as in a covered window.
+      osc(7501, "state=done:app=claude");
+      detectIn(2, "sleep", "100");
+      expect(view.getIcon()).toBe(BEZEL_ICON);
+      runFrames();
+      expect(view.getIcon()).toBe(BEZEL_ICON);
+      // The agent's own job again, with fg.
+      detectIn(1, "node", "./my-agent.js");
+      expect(view.getIcon()).toBe(CLAUDE);
+    });
+
+    it("drops the name of a status and the prompt after it that come in one frame", async () => {
+      const { osc, view } = await openWithLogo();
+      osc(7501, "state=done:app=claude");
+      osc(133, "A");
+      runFrames();
+      expect(view.getIcon()).toBe(BEZEL_ICON);
+    });
+
+    it("drops the name at a prompt that came while Program icon was off", async () => {
+      const { context, osc, view } = await openWithLogo();
+      osc(7501, "state=done:app=claude");
+      runFrames();
+      mutateSettings(context, { showProgramIcon: false });
+      osc(133, "A");
+      runFrames();
+      mutateSettings(context, { showProgramIcon: true });
+      expect(view.getIcon()).toBe(BEZEL_ICON);
+    });
+
+    it("keeps Node.js for npx through npm's renames of its process", async () => {
+      const { detectIn, view } = await openWithLogo();
+      detectIn(1, "node", "/opt/homebrew/opt/node/bin/npx", "-c", "sleep 2");
+      vi.advanceTimersByTime(51);
+      detectIn(1, "npm", "", "", "");
+      vi.advanceTimersByTime(50);
+      detectIn(1, "npm exec", "", "", "");
+      vi.advanceTimersByTime(DWELL);
+      expect(view.getIcon()).toBe("terminal:tab-app-node");
+    });
+
+    it("draws the terminal's icon and registers nothing once the plugin's unload ran, last registered first", async () => {
+      const add = vi.spyOn(library, "addIcon"),
+        { detect, made, view } = await openWithLogo();
+      detect("claude");
+      vi.advanceTimersByTime(DWELL);
+      expect(view.getIcon()).toBe(CLAUDE);
+      expect(add).toHaveBeenCalledOnce();
+      // Obsidian's `Component.unload` pops what the plugin registered.
+      const unloads = vi
+        .mocked(made.context)
+        .register.mock.calls.map(([callback]) => callback);
+      for (const callback of unloads.reverse()) {
+        callback();
+      }
+      expect(registeredIcon(CLAUDE)).toBeNull();
+      // `unregisterView` then saves the layout: the view's icon is asked.
+      expect(view.getIcon()).toBe(BEZEL_ICON);
+      expect(add).toHaveBeenCalledOnce();
+      expect(registeredIcon(CLAUDE)).toBeNull();
+    });
+
+    it("shows nothing of the terminal before a restart: the new one starts with the terminal's icon", async () => {
+      const { closing, detect, foregroundListeners, view } =
+          await openWithLogo(),
+        gone = deferred();
+      detect("claude");
+      vi.advanceTimersByTime(DWELL);
+      expect(view.getIcon()).toBe(CLAUDE);
+
+      closing.until = gone.promise;
+      view["startEmulator"](false);
+      await tick();
+      expect(view.getIcon()).toBe(BEZEL_ICON);
+      // Both still listen; only the new terminal speaks for the tab.
+      expect(foregroundListeners.size).toBe(2);
+      const [old] = foregroundListeners;
+      old?.({ argv: ["lazygit"] });
+      vi.advanceTimersByTime(DWELL);
+      expect(view.getIcon()).toBe(BEZEL_ICON);
+      gone.resolve(undefined);
+      await tick();
+      expect(foregroundListeners.size).toBe(1);
+      detect("lazygit");
+      vi.advanceTimersByTime(DWELL);
+      expect(view.getIcon()).toBe(LAZYGIT);
+    });
+
+    it("draws the terminal's icon at once when Program icon is turned off, stops listening, and starts again from the program's own name when turned on", async () => {
+      const {
+        context,
+        detectIn,
+        drawn,
+        foregroundListeners,
+        osc,
+        replay,
+        updateHeader,
+        view,
+      } = await openWithLogo();
+      replay.on = true;
+      detectIn(1, "lazygit");
+      vi.advanceTimersByTime(DWELL);
+      osc(7501, "state=working:app=claude");
+      runFrames();
+      expect(view.getIcon()).toBe(CLAUDE);
+      updateHeader.mockClear();
+
+      mutateSettings(context, { showProgramIcon: false });
+      expect(drawn()).toEqual([BEZEL_ICON]);
+      expect(foregroundListeners.size).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+      detectIn(1, "lazygit");
+      vi.runAllTimers();
+      expect(view.getIcon()).toBe(BEZEL_ICON);
+
+      // On again: the name the program gave is there as soon as the host's
+      // replayed line puts its group in front.
+      mutateSettings(context, { showProgramIcon: true });
+      await tick();
+      expect(view.getIcon()).toBe(CLAUDE);
+      expect(drawn().at(-1)).toBe(CLAUDE);
+      expect(foregroundListeners.size).toBe(1);
+    });
+
+    it("shows a found program's logo again after Program icon goes off and on", async () => {
+      const { context, detectIn, replay, view } = await openWithLogo();
+      replay.on = true;
+      detectIn(1, "lazygit");
+      vi.advanceTimersByTime(DWELL);
+      expect(view.getIcon()).toBe(LAZYGIT);
+      mutateSettings(context, { showProgramIcon: false });
+      mutateSettings(context, { showProgramIcon: true });
+      await tick();
+      expect(view.getIcon()).toBe(BEZEL_ICON);
+      vi.advanceTimersByTime(DWELL);
+      expect(view.getIcon()).toBe(LAZYGIT);
+    });
+
+    it("does not give a name to the program that followed it, after off and on", async () => {
+      const {
+        context,
+        detect,
+        detectIn,
+        drawn,
+        osc,
+        replay,
+        updateHeader,
+        view,
+      } = await openWithLogo();
+      replay.on = true;
+      detectIn(1, "node", "./my-agent.js");
+      osc(7501, "state=done:app=claude");
+      runFrames();
+      expect(view.getIcon()).toBe(CLAUDE);
+      // The agent exits; its Done stays past the prompt.
+      detect();
+      osc(133, "A");
+      runFrames();
+      detectIn(2, "htop");
+      vi.advanceTimersByTime(DWELL);
+      expect(view.getIcon()).toBe("terminal:tab-app-htop");
+      updateHeader.mockClear();
+
+      mutateSettings(context, { showProgramIcon: false });
+      mutateSettings(context, { showProgramIcon: true });
+      await tick();
+      vi.advanceTimersByTime(DWELL);
+      expect(view.getIcon()).toBe("terminal:tab-app-htop");
+      expect(drawn()).not.toContain(CLAUDE);
+    });
+
+    it("the same with no prompt mark, the program gone while off", async () => {
+      const { context, detectIn, drawn, osc, replay, updateHeader, view } =
+        await openWithLogo();
+      replay.on = true;
+      detectIn(1, "node", "./my-agent.js");
+      osc(7501, "state=done:app=claude");
+      runFrames();
+      expect(view.getIcon()).toBe(CLAUDE);
+      updateHeader.mockClear();
+
+      mutateSettings(context, { showProgramIcon: false });
+      detectIn(2, "htop");
+      mutateSettings(context, { showProgramIcon: true });
+      await tick();
+      vi.advanceTimersByTime(DWELL);
+      expect(view.getIcon()).toBe("terminal:tab-app-htop");
+      expect(drawn()).not.toContain(CLAUDE);
+    });
+
+    it("shows a suspended job's name with fg after off and on", async () => {
+      const { context, detect, detectIn, osc, replay, view } =
+        await openWithLogo();
+      replay.on = true;
+      detectIn(1, "node", "./my-agent.js");
+      osc(7501, "state=done:app=claude");
+      runFrames();
+      expect(view.getIcon()).toBe(CLAUDE);
+      // Ctrl-Z: the shell is back.
+      detect();
+      mutateSettings(context, { showProgramIcon: false });
+      mutateSettings(context, { showProgramIcon: true });
+      await tick();
+      expect(view.getIcon()).toBe(BEZEL_ICON);
+      detectIn(1, "node", "./my-agent.js");
+      expect(view.getIcon()).toBe(CLAUDE);
+    });
+
+    it("drops the name at a prompt under ssh, though its Done stays", async () => {
+      const { context, detectIn, osc, replay, view } = await openWithLogo();
+      replay.on = true;
+      detectIn(1, "ssh", "host");
+      osc(7501, "state=done:app=claude");
+      runFrames();
+      expect(view.getIcon()).toBe(CLAUDE);
+      // The remote shell marks its prompt; ssh stays in front.
+      osc(133, "A");
+      runFrames();
+      expect(view.getIcon()).toBe(CLAUDE);
+      vi.advanceTimersByTime(WAIT);
+      expect(view.getIcon()).toBe(BEZEL_ICON);
+      mutateSettings(context, { showProgramIcon: false });
+      mutateSettings(context, { showProgramIcon: true });
+      await tick();
+      expect(view.getIcon()).toBe(BEZEL_ICON);
+    });
+
+    it("shows a name given before the program was found, from its next identical status", async () => {
+      const { detect, detectIn, osc, view } = await openWithLogo();
+      detect();
+      osc(7501, "state=working:app=claude");
+      runFrames();
+      expect(view.getIcon()).toBe(BEZEL_ICON);
+      detectIn(1, "node", "./my-agent.js");
+      // The same status, now under the program's group: nothing it shows
+      // changes, and it still names the program.
+      osc(7501, "state=working:app=claude");
+      runFrames();
+      expect(view.getIcon()).toBe(CLAUDE);
+    });
+
+    it("keeps the name under ssh when the program says the same again inside the wait", async () => {
+      const { detectIn, osc, view } = await openWithLogo();
+      detectIn(1, "ssh", "host");
+      osc(7501, "state=done:app=claude");
+      runFrames();
+      expect(view.getIcon()).toBe(CLAUDE);
+      osc(133, "A");
+      runFrames();
+      expect(view.getIcon()).toBe(CLAUDE);
+      vi.advanceTimersByTime(WAIT - 1);
+      osc(7501, "state=done:app=claude");
+      runFrames();
+      vi.advanceTimersByTime(WAIT);
+      expect(view.getIcon()).toBe(CLAUDE);
+    });
+
+    it("shows the name again where the host never reports, when the program says the same after a prompt", async () => {
+      const { osc, view } = await openWithLogo();
+      osc(7501, "state=done:app=claude");
+      runFrames();
+      expect(view.getIcon()).toBe(CLAUDE);
+      osc(133, "A");
+      runFrames();
+      expect(view.getIcon()).toBe(BEZEL_ICON);
+      osc(7501, "state=done:app=claude");
+      runFrames();
+      expect(view.getIcon()).toBe(CLAUDE);
+    });
+
+    it("keeps one icon for 60 s of a title that changes every 100 ms, and registers it once", async () => {
+      const add = vi.spyOn(library, "addIcon"),
+        { detect, drawn, title, updateHeader } = await openWithLogo("animated");
+      detect("claude");
+      vi.advanceTimersByTime(DWELL);
+      updateHeader.mockClear();
+      for (let step = 0; step < 600; step++) {
+        title(`${"⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[step % 10] ?? ""} Claude Code`);
+        if (step % 20 === 0) {
+          detect("claude");
+        }
+        vi.advanceTimersByTime(100);
+      }
+      expect(new Set(drawn())).toEqual(new Set([CLAUDE]));
+      expect(drawn().length).toBeGreaterThan(0);
+      expect(addedIds(add)).toEqual([CLAUDE]);
+    });
+
+    it("slides no title in for a change of the icon alone", async () => {
+      const { detect, drawn, header, title, view } =
+          await openWithLogo("animated"),
+        sliding = (): boolean =>
+          header.hasAttribute("data-terminal-title-change");
+      // The first title the view gives its tab.
+      view["state"] = TerminalView.State.DEFAULT;
+      detect("claude");
+      vi.advanceTimersByTime(DWELL);
+      expect(drawn().at(-1)).toBe(CLAUDE);
+      expect(sliding()).toBe(false);
+      detect();
+      expect(drawn().at(-1)).toBe(BEZEL_ICON);
+      expect(sliding()).toBe(false);
+      // A new title still slides in.
+      title("vim");
+      expect(sliding()).toBe(true);
+    });
+
+    it("never puts the argv anywhere but the face: no log, no header, no title", async () => {
+      const spies = (["debug", "error", "info", "log", "warn"] as const).map(
+          (method) => vi.spyOn(self.console, method),
+        ),
+        { detect, header, view } = await openWithLogo("animated");
+      detect("mysql", `-p${SECRET}`);
+      vi.advanceTimersByTime(DWELL);
+      detect("claude", SECRET);
+      vi.advanceTimersByTime(DWELL);
+      expect(view.getIcon()).toBe(CLAUDE);
+      for (const spy of spies) {
+        expect(JSON.stringify(spy.mock.calls)).not.toContain(SECRET);
+      }
+      expect(header.outerHTML).not.toContain(SECRET);
+      expect(view.getDisplayText()).not.toContain(SECRET);
+      expect(JSON.stringify(view.getState())).not.toContain(SECRET);
+    });
+
+    it("leaves nothing behind after 20 terminals opened and closed: no listener, no timer, one registration per logo, and every one removed as the plugin unloads", async () => {
+      const add = vi.spyOn(library, "addIcon"),
+        made = makeTerminalContext({ tabStatus: "still" }),
+        listeners: number[] = [],
+        timers: number[] = [];
+      for (let cycle = 0; cycle < 20; cycle++) {
+        const { detect, foregroundListeners, osc, view } = await openWithLogo(
+          "still",
+          true,
+          made,
+        );
+        detect(cycle % 2 === 0 ? "claude" : "lazygit");
+        vi.advanceTimersByTime(DWELL);
+        osc(7501, "state=working:app=claude");
+        runFrames();
+        detect("nvim");
+        view.unload();
+        await tick();
+        runFrames();
+        listeners.push(foregroundListeners.size);
+        timers.push(vi.getTimerCount());
+      }
+      expect(listeners).toEqual(Array.from({ length: 20 }, () => 0));
+      expect(timers).toEqual(Array.from({ length: 20 }, () => 0));
+      expect([...addedIds(add)].sort()).toEqual([CLAUDE, LAZYGIT]);
+      // The plugin unloads: what it registered goes.
+      expect(registeredIcon(CLAUDE)).not.toBeNull();
+      const unloads = vi.mocked(made.context).register.mock.calls;
+      expect(unloads).toHaveLength(1);
+      for (const [callback] of unloads) {
+        callback();
+      }
+      for (const id of [CLAUDE, LAZYGIT]) {
+        expect(registeredIcon(id), id).toBeNull();
+      }
+    });
+  });
 });
 
 describe("TerminalView.dressUnloadedTabs", () => {
@@ -5280,6 +5925,35 @@ describe("TerminalView.dressUnloadedTabs", () => {
         expect(vi.mocked(setIcon).mock.calls, tabStatus).toEqual(
           saved === id ? [] : [[tab.icon, id]],
         );
+      }
+    },
+  );
+
+  it.each([
+    ["drawn", true],
+    ["no longer registered", false],
+  ] as const)(
+    "brings a tab saved with a program's logo, %s, to the terminal's icon of the current Program status",
+    (_what, drawn) => {
+      for (const tabStatus of Settings.TAB_STATUSES) {
+        const { context, workspace } = makeTerminalContext({ tabStatus }),
+          tab = unloadedTab("terminal:tab-app-claude", drawn),
+          id = TAB_ICONS[tabStatus];
+        vi.spyOn(workspace, "getLeavesOfType").mockReturnValue([tab.leaf]);
+        vi.mocked(setIcon).mockClear();
+
+        TerminalView.dressUnloadedTabs(context);
+
+        // The next layout it is saved with names the terminal's icon.
+        expect(tab.view.icon, tabStatus).toBe(id);
+        expect(vi.mocked(setIcon).mock.calls, tabStatus).toEqual([
+          [tab.icon, id],
+        ]);
+        redraw(tab);
+        expect(vi.mocked(setIcon).mock.calls.at(-1), tabStatus).toEqual([
+          tab.icon,
+          id,
+        ]);
       }
     },
   );
@@ -5471,6 +6145,32 @@ describe("TerminalView.dressUnloadedTabs", () => {
     TerminalView.load(context);
     return { ...made, disposers, layoutListeners, ready };
   }
+
+  it("removes the programs' logos when Program icon is turned off and as the plugin unloads, and at no other change", () => {
+    const { context, disposers } = loadViews({ tabStatus: "still" }),
+      removers: ReturnType<typeof vi.fn>[] = [],
+      add = vi.spyOn(library, "addIcon").mockImplementation(() => {
+        const remove = vi.fn();
+        removers.push(remove);
+        return remove;
+      });
+    expect(ensureProgramIcon(context, "claude", BEZEL_ICON)).toBe(
+      "terminal:tab-app-claude",
+    );
+    expect(add).toHaveBeenCalledOnce();
+    mutateSettings(context, { tabStatus: "none" });
+    mutateSettings(context, { tabStatus: "animated" });
+    expect(removers[0]).not.toHaveBeenCalled();
+
+    mutateSettings(context, { showProgramIcon: false });
+    expect(removers[0]).toHaveBeenCalledOnce();
+    mutateSettings(context, { showProgramIcon: true });
+    expect(removers[0]).toHaveBeenCalledOnce();
+
+    ensureProgramIcon(context, "claude", BEZEL_ICON);
+    for (const dispose of disposers) dispose();
+    expect(removers.map((remove) => remove.mock.calls.length)).toEqual([1, 1]);
+  });
 
   it.each(Settings.TAB_STATUSES)(
     "goes over the tabs when the layout is ready and whenever it changes, under %s",

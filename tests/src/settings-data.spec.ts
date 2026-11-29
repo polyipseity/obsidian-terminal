@@ -1651,6 +1651,48 @@ describe("src/settings-data.ts", () => {
     expect(bad.value.showTerminalTabPrefix).toBe(false);
   });
 
+  describe("Program icon", () => {
+    it("is on by default: a tab shows its program's logo", () => {
+      expect(Settings.DEFAULT.showProgramIcon).toBe(true);
+    });
+
+    it("turns on for settings saved before it existed", () => {
+      const { showProgramIcon: _gone, ...before } = Settings.DEFAULT,
+        fixed = Settings.fix(JSON.parse(JSON.stringify(before)));
+      expect(fixed.value.showProgramIcon).toBe(true);
+      expect(Settings.fix({}).value.showProgramIcon).toBe(true);
+    });
+
+    it.each([true, false])("keeps %s", (showProgramIcon) => {
+      const fixed = Settings.fix({ showProgramIcon });
+      expect(fixed.value.showProgramIcon).toBe(showProgramIcon);
+    });
+
+    it("keeps off through a round trip of the saved settings", () => {
+      const saved: unknown = JSON.parse(
+          JSON.stringify({ ...Settings.DEFAULT, showProgramIcon: false }),
+        ),
+        fixed = Settings.fix(saved);
+      expect(fixed.value.showProgramIcon).toBe(false);
+      expect(Settings.fix(fixed.value).value.showProgramIcon).toBe(false);
+    });
+
+    it.each(["false", 0, 1, null, {}, []])(
+      "turns %j, which is no boolean, into the default",
+      (bad) => {
+        expect(
+          Settings.fix({ showProgramIcon: bad }).value.showProgramIcon,
+        ).toBe(true);
+      },
+    );
+
+    it("is no experiment: it is not among the experimental flags", () => {
+      expect(
+        Settings.fix({ showProgramIcon: false }).value.experiments,
+      ).not.toHaveProperty("showProgramIcon");
+    });
+  });
+
   describe("Program status", () => {
     // Options of earlier designs of this feature, never released.
     const REMOVED_KEYS = [

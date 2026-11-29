@@ -500,6 +500,8 @@
       "none": "None",
       "still": "Still"
     },
+    "program-icon": "Program icon",
+    "program-icon-description": "Shows the logo of the program that runs in a $t(generic.terminal) on its $t(generic.tab), for the programs the plugin has a logo for. On macOS and Linux the program is detected in $t(generic.terminal)s opened after this is turned on. Everywhere, a program can name itself with OSC 7501 while Program status is shown.",
     "terminal-options": "$t(generic.terminal-option_other, capitalize)",
     "terminal-options-description": "Shallow-merged into every $t(generic.profile) unless a specific $t(generic.profile) explicitly overrides them.",
     "terminal-options-edit": "$t(generic.edit, capitalize)",

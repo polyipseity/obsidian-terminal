@@ -6962,6 +6962,281 @@ describe("ProgramStatusAddon", () => {
     expect(addon.status?.state).toBe("working");
   });
 
+  describe("onPrompt", () => {
+    /** A bed whose owner also hears of prompts, with the order of the calls. */
+    function createPromptBed() {
+      const mock = createStatusMockTerminal(),
+        calls: string[] = [],
+        onChange = vi.fn((status: ProgramStatusAddon.Status | null) => {
+          calls.push(`status ${status?.state ?? "none"} ${status?.app ?? ""}`);
+        }),
+        onPrompt = vi.fn(() => {
+          calls.push("prompt");
+        }),
+        addon = new ProgramStatusAddon({ onChange, onPrompt });
+      addon.activate(mock.terminal);
+      return {
+        ...mock,
+        addon,
+        calls,
+        onChange,
+        onPrompt,
+        report: (payload: string): boolean[] => mock.triggerOsc(7501, payload),
+      };
+    }
+
+    it("tells of a prompt after a kept Done in the next frame, and keeps the record and its status", () => {
+      // tracker-probe-2.ts A: the record a finished program leaves.
+      const { addon, calls, onPrompt, report, triggerOsc } = createPromptBed();
+      report("state=done:app=codex");
+      runFrame();
+      expect(triggerOsc(133, "A")).toEqual([false]);
+      expect(onPrompt).not.toHaveBeenCalled();
+      runFrame();
+      expect(calls).toEqual(["status done codex", "prompt"]);
+      expect(addon.status).toMatchObject({ app: "codex", state: "done" });
+    });
+
+    it("tells the prompt after the status it follows, when both come in one frame", () => {
+      const { calls, report, triggerOsc } = createPromptBed();
+      report("state=done:app=claude");
+      triggerOsc(133, "A");
+      runFrame();
+      expect(calls).toEqual(["status done claude", "prompt"]);
+    });
+
+    it("forgets a prompt that a report follows in the same frame", () => {
+      const { calls, report, triggerOsc } = createPromptBed();
+      report("state=done:app=claude");
+      runFrame();
+      triggerOsc(133, "A");
+      report("state=working:app=codex");
+      runFrame();
+      expect(calls).toEqual(["status done claude", "status working codex"]);
+    });
+
+    it("says nothing of a prompt with no record, and asks for no frame", () => {
+      const { calls, triggerOsc } = createPromptBed();
+      triggerOsc(133, "A");
+      expect(requestFrame).not.toHaveBeenCalled();
+      runFrame();
+      expect(calls).toEqual([]);
+    });
+
+    it("leaves a prompt that dropped the only record to the status", () => {
+      const { calls, report, triggerOsc } = createPromptBed();
+      report("state=working:app=claude");
+      runFrame();
+      triggerOsc(133, "A");
+      runFrame();
+      expect(calls).toEqual(["status working claude", "status none "]);
+    });
+
+    it("tells once per prompt, and not at the other marks", () => {
+      const { onPrompt, report, triggerOsc } = createPromptBed();
+      report("state=error:app=cargo");
+      runFrame();
+      for (const payload of ["B", "C", "D;0", "", "P;k=A"]) {
+        triggerOsc(133, payload);
+      }
+      runFrame();
+      expect(onPrompt).not.toHaveBeenCalled();
+      triggerOsc(133, "A");
+      triggerOsc(133, "A;aid=1");
+      runFrame();
+      runFrame();
+      expect(onPrompt).toHaveBeenCalledOnce();
+      triggerOsc(133, "A");
+      runFrame();
+      expect(onPrompt).toHaveBeenCalledTimes(2);
+    });
+
+    it("asks for no frame at a prompt after a kept record when nobody listens for prompts", () => {
+      const { report, triggerOsc } = createBed();
+      report("state=done:app=claude");
+      runFrame();
+      requestFrame.mockClear();
+      triggerOsc(133, "A");
+      expect(requestFrame).not.toHaveBeenCalled();
+    });
+
+    it("says nothing after it is disposed", () => {
+      const { addon, onPrompt, report, triggerOsc } = createPromptBed();
+      report("state=done:app=claude");
+      runFrame();
+      triggerOsc(133, "A");
+      addon.dispose();
+      runFrame();
+      expect(onPrompt).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("onReport", () => {
+    it("tells of each report as it is parsed, before the frame that announces it", () => {
+      const calls: string[] = [],
+        mock = createStatusMockTerminal(),
+        addon = new ProgramStatusAddon({
+          onChange: (status) => {
+            calls.push(`status ${status?.state ?? "none"}`);
+          },
+          onReport: () => {
+            calls.push("report");
+          },
+        });
+      addon.activate(mock.terminal);
+      mock.triggerOsc(7501, "state=working:app=claude");
+      expect(calls).toEqual(["report"]);
+      // The same again changes nothing shown, and is still a report.
+      mock.triggerOsc(7501, "state=working:app=claude");
+      mock.triggerOsc(7501, "state=done:app=claude");
+      expect(calls).toEqual(["report", "report", "report"]);
+      runFrame();
+      expect(calls).toEqual(["report", "report", "report", "status done"]);
+    });
+
+    it("says nothing of a query, a clear, a prompt or a reset", () => {
+      const onReport = vi.fn(),
+        mock = createStatusMockTerminal(),
+        addon = new ProgramStatusAddon({ onChange: vi.fn(), onReport });
+      addon.activate(mock.terminal);
+      mock.triggerOsc(7501, "?");
+      mock.triggerOsc(7501, "state=clear");
+      mock.triggerOsc(133, "A");
+      mock.triggerEsc("c");
+      expect(onReport).not.toHaveBeenCalled();
+      expect(addon.status).toBeNull();
+    });
+  });
+
+  describe("onRepeat", () => {
+    /** A bed whose owner also hears of prompts and repeats, in order. */
+    function createRepeatBed() {
+      const mock = createStatusMockTerminal(),
+        calls: string[] = [],
+        onChange = vi.fn((status: ProgramStatusAddon.Status | null) => {
+          calls.push(`status ${status?.state ?? "none"} ${status?.app ?? ""}`);
+        }),
+        onPrompt = vi.fn(() => {
+          calls.push("prompt");
+        }),
+        onRepeat = vi.fn((status: ProgramStatusAddon.Status | null) => {
+          calls.push(`repeat ${status?.state ?? "none"} ${status?.app ?? ""}`);
+        }),
+        addon = new ProgramStatusAddon({ onChange, onPrompt, onRepeat }),
+        report = (payload: string): boolean[] => mock.triggerOsc(7501, payload),
+        /** Done, a frame, the same again, a frame. */
+        repeat = (): void => {
+          report("state=done:app=claude");
+          runFrame();
+          report("state=done:app=claude");
+          runFrame();
+        };
+      addon.activate(mock.terminal);
+      return { ...mock, addon, calls, onChange, onRepeat, repeat, report };
+    }
+
+    it("tells of a report that leaves the status as announced, in place of onChange", () => {
+      const { calls, repeat } = createRepeatBed();
+      repeat();
+      expect(calls).toEqual(["status done claude", "repeat done claude"]);
+    });
+
+    it("tells once for several identical reports in one frame", () => {
+      const { calls, report } = createRepeatBed();
+      report("state=done:app=claude");
+      runFrame();
+      report("state=done:app=claude");
+      report("state=done:app=claude");
+      report("state=done:app=claude");
+      runFrame();
+      runFrame();
+      expect(calls).toEqual(["status done claude", "repeat done claude"]);
+    });
+
+    it("tells of a report of a record that does not show, with the status that shows", () => {
+      const { calls, report } = createRepeatBed();
+      report("state=done:app=claude");
+      runFrame();
+      // Idle is less urgent than Done: the record shown stays Done.
+      report("id=a:state=idle");
+      runFrame();
+      expect(calls).toEqual(["status done claude", "repeat done claude"]);
+    });
+
+    it("leaves a forced renotify to onChange", () => {
+      const { addon, calls, onChange, onRepeat, report, repeat } =
+        createRepeatBed();
+      repeat();
+      expect(onRepeat).toHaveBeenCalledOnce();
+      addon.markSeen();
+      report("state=done:app=claude");
+      runFrame();
+      expect(onChange).toHaveBeenCalledTimes(2);
+      expect(onRepeat).toHaveBeenCalledOnce();
+      expect(calls).toEqual([
+        "status done claude",
+        "repeat done claude",
+        "status done claude",
+      ]);
+    });
+
+    it("comes before the prompt of the same frame", () => {
+      const { calls, report, triggerOsc } = createRepeatBed();
+      report("state=done:app=claude");
+      runFrame();
+      report("state=done:app=claude");
+      triggerOsc(133, "A");
+      runFrame();
+      expect(calls).toEqual([
+        "status done claude",
+        "repeat done claude",
+        "prompt",
+      ]);
+    });
+
+    it("is all that follows a prompt and a report in one frame", () => {
+      const { calls, report, triggerOsc } = createRepeatBed();
+      report("state=done:app=claude");
+      runFrame();
+      triggerOsc(133, "A");
+      report("state=done:app=claude");
+      runFrame();
+      expect(calls).toEqual(["status done claude", "repeat done claude"]);
+    });
+
+    it("says nothing of a report parsed after the process ended", () => {
+      const { addon, onRepeat, report, repeat } = createRepeatBed();
+      repeat();
+      expect(onRepeat).toHaveBeenCalledOnce();
+      addon.processExited();
+      report("state=done:app=claude");
+      runFrame();
+      vi.runAllTimers();
+      expect(onRepeat).toHaveBeenCalledOnce();
+    });
+
+    it("says nothing once disposed", () => {
+      const { addon, onRepeat, report, repeat } = createRepeatBed();
+      repeat();
+      expect(onRepeat).toHaveBeenCalledOnce();
+      report("state=done:app=claude");
+      addon.dispose();
+      runFrame();
+      vi.runAllTimers();
+      expect(onRepeat).toHaveBeenCalledOnce();
+    });
+
+    it("says nothing when the status changed", () => {
+      const { calls, onRepeat, report } = createRepeatBed();
+      report("state=working:app=claude");
+      runFrame();
+      report("state=done:app=claude");
+      runFrame();
+      expect(onRepeat).not.toHaveBeenCalled();
+      expect(calls).toEqual(["status working claude", "status done claude"]);
+    });
+  });
+
   it("drops working and blocked when the process exits, keeps done and error", () => {
     const { addon, report } = createBed();
     report("state=working");

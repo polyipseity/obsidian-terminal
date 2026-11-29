@@ -154,6 +154,7 @@
     "prewarm-conpty-icon": "zap",
     "profiles-edit-icon": "$t(asset:generic.edit-list-icon)",
     "profiles-icon": "$t(asset:generic.profile-icon)",
+    "program-icon-icon": "image",
     "python-download-icon": "download",
     "python-executable-icon": "file-cog",
     "python-recheck-icon": "refresh-cw",

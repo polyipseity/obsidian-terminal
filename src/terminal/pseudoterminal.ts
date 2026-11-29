@@ -73,6 +73,13 @@ import type { Log } from "../patch.js";
 import type { Settings } from "../settings-data.js";
 import { DisposerAddon } from "./emulator-addons.js";
 import { applyEnv } from "./environment.js";
+import {
+  FOREGROUND_FD,
+  FOREGROUND_FD_ENVIRONMENT_VARIABLE,
+  type ForegroundProgram,
+  ForegroundProgramDecoder,
+  type ForegroundProgramListener,
+} from "./foreground-program.js";
 import unixPseudoterminalPy from "./unix_pseudoterminal.py";
 import win32ConPtyPy from "./win32_conpty.py";
 import win32ResizerPy from "./win32_resizer.py";
@@ -366,6 +373,15 @@ export interface Pseudoterminal {
   /** ConPTY only: keeps output out of the terminal until `until` settles,
    * either way, then writes it in order. Call it before {@link pipe}. */
   readonly holdOutput?: ((until: Promise<unknown>) => void) | undefined;
+  /**
+   * Unix only: hears the foreground program whenever it changes. A listener
+   * that subscribes late is called once at once with the latest report, if
+   * there is one. Returns what unsubscribes it. Reports come only from a
+   * terminal spawned with `reportForegroundProgram`, and end when its
+   * process exits.
+   */
+  readonly onForegroundProgram?:
+    ((listener: ForegroundProgramListener) => () => void) | undefined;
 }
 
 export class RefPsuedoterminal<
@@ -415,6 +431,12 @@ export class RefPsuedoterminal<
   public get holdOutput(): ((until: Promise<unknown>) => void) | undefined {
     const { delegate } = this;
     return delegate.holdOutput?.bind(delegate);
+  }
+
+  public get onForegroundProgram():
+    ((listener: ForegroundProgramListener) => () => void) | undefined {
+    const { delegate } = this;
+    return delegate.onForegroundProgram?.bind(delegate);
   }
 
   public dup(): RefPsuedoterminal<T> {
@@ -1048,6 +1070,8 @@ export interface ShellPseudoterminalArguments {
   readonly win32Backend?: Settings.Profile.Win32Backend | undefined;
   readonly columns?: number | undefined;
   readonly rows?: number | undefined;
+  /** Unix only: ask the host to report the foreground program. Default: not asked. */
+  readonly reportForegroundProgram?: boolean | undefined;
 }
 
 /**
@@ -1502,6 +1526,12 @@ class UnixPseudoterminal implements Pseudoterminal {
   static readonly #cmdio = 3;
   public readonly shell;
   public readonly onExit;
+  readonly #foregroundListeners = new Set<ForegroundProgramListener>();
+  #foregroundProgram: ForegroundProgram | null = null;
+  /** Set while no report can come: not asked for at spawn, or the process
+   * has exited. */
+  #foregroundEnded: boolean;
+  #stopForegroundProgram: () => void = noop;
 
   public constructor(
     protected readonly context: TerminalPlugin,
@@ -1511,9 +1541,12 @@ class UnixPseudoterminal implements Pseudoterminal {
       environment,
       executable,
       pythonExecutable,
+      reportForegroundProgram,
     }: ShellPseudoterminalArguments,
   ) {
-    const { language } = context;
+    const { language } = context,
+      reportForeground = reportForegroundProgram === true;
+    this.#foregroundEnded = !reportForeground;
     this.shell = spawnPromise(async () => {
       if (isNil(pythonExecutable)) {
         throw new Error(
@@ -1521,19 +1554,33 @@ class UnixPseudoterminal implements Pseudoterminal {
         );
       }
       const [childProcess2, unixPseudoterminalPy2] = await Promise.all([
-        childProcess,
-        unixPseudoterminalPy,
-      ]);
-      return childProcess2.spawn(
-        pythonExecutable,
-        ["-c", unixPseudoterminalPy2, executable].concat(args ?? []),
-        {
-          cwd,
-          env: await applyEnv({ profile: environment }),
-          stdio: ["pipe", "pipe", "pipe", "pipe"],
-          windowsHide: true,
-        },
-      );
+          childProcess,
+          unixPseudoterminalPy,
+        ]),
+        stream2 = reportForeground ? await stream : null,
+        child = childProcess2.spawn(
+          pythonExecutable,
+          ["-c", unixPseudoterminalPy2, executable].concat(args ?? []),
+          {
+            cwd,
+            env: await applyEnv({
+              profile: reportForeground
+                ? [
+                    ...(environment ?? []),
+                    [FOREGROUND_FD_ENVIRONMENT_VARIABLE, String(FOREGROUND_FD)],
+                  ]
+                : environment,
+            }),
+            stdio: reportForeground
+              ? ["pipe", "pipe", "pipe", "pipe", "pipe"]
+              : ["pipe", "pipe", "pipe", "pipe"],
+            windowsHide: true,
+          },
+        );
+      if (stream2 !== null) {
+        this.#watchForegroundProgram(child.stdio[FOREGROUND_FD], stream2);
+      }
+      return child;
     }).then((ret) => {
       logChildStderr(ret);
       // Input still queued for a proxy that has exited fails with an error
@@ -1551,6 +1598,12 @@ class UnixPseudoterminal implements Pseudoterminal {
           });
         }),
     );
+    if (reportForeground) {
+      const endForegroundProgram = (): void => {
+        this.#endForegroundProgram();
+      };
+      this.onExit.then(endForegroundProgram, endForegroundProgram);
+    }
   }
 
   public async kill(): Promise<void> {
@@ -1559,6 +1612,17 @@ class UnixPseudoterminal implements Pseudoterminal {
         this.context.language.value.t("errors.error-killing-pseudoterminal"),
       );
     }
+  }
+
+  public onForegroundProgram(listener: ForegroundProgramListener): () => void {
+    if (this.#foregroundEnded) return noop;
+    const listeners = this.#foregroundListeners,
+      program = this.#foregroundProgram;
+    listeners.add(listener);
+    if (program !== null) UnixPseudoterminal.#tell(listener, program);
+    return () => {
+      listeners.delete(listener);
+    };
   }
 
   public async pipe(terminal: Terminal): Promise<void> {
@@ -1578,6 +1642,62 @@ class UnixPseudoterminal implements Pseudoterminal {
       throw new TypeError(toJSONOrString(cmdio));
     }
     await writePromise(cmdio, `${String(columns)}x${String(rows)}\n`);
+  }
+
+  /** Calls `listener` and keeps what it throws from the other listeners. */
+  static #tell(
+    listener: ForegroundProgramListener,
+    program: ForegroundProgram,
+  ): void {
+    try {
+      listener(program);
+    } catch (error) {
+      self.console.error(error);
+    }
+  }
+
+  /**
+   * Reads the host's reports from `channel`. The argv can hold secrets, so
+   * neither a chunk nor a report is ever logged.
+   */
+  #watchForegroundProgram(
+    channel: unknown,
+    stream2: typeof import("node:stream"),
+  ): void {
+    if (!(channel instanceof stream2.Readable)) return;
+    const decoder = new ForegroundProgramDecoder(),
+      onData = (chunk: unknown): void => {
+        if (typeof chunk !== "string" && !(chunk instanceof Uint8Array)) return;
+        for (const program of decoder.push(chunk)) {
+          this.#reportForegroundProgram(program);
+        }
+      };
+    channel.on("data", onData);
+    // Stays until the stream closes, which can be after the exit: an error
+    // without a listener is an uncaught exception.
+    channel.on("error", (error: Error) => {
+      /* @__PURE__ */ self.console.debug(error);
+    });
+    this.#stopForegroundProgram = (): void => {
+      channel.off("data", onData);
+    };
+  }
+
+  #reportForegroundProgram(program: ForegroundProgram): void {
+    if (this.#foregroundEnded) return;
+    this.#foregroundProgram = program;
+    for (const listener of [...this.#foregroundListeners]) {
+      UnixPseudoterminal.#tell(listener, program);
+    }
+  }
+
+  /** The process is gone, and so is its program: no listener stays. */
+  #endForegroundProgram(): void {
+    this.#foregroundEnded = true;
+    this.#foregroundProgram = null;
+    this.#foregroundListeners.clear();
+    this.#stopForegroundProgram();
+    this.#stopForegroundProgram = noop;
   }
 }
 

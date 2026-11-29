@@ -1496,6 +1496,10 @@ class MainWindowRow extends Setting {
   public readonly dropdownOptions = new Map<string, string>();
   /** What the dropdown calls when the user chooses. */
   protected changed: ((value: string) => unknown) | null = null;
+  /** The toggle, kept across redraws as the dropdown is. */
+  public toggle: ToggleComponent | null = null;
+  /** What the toggle calls when the user flips it. */
+  protected flipped: ((value: boolean) => unknown) | null = null;
 
   public override setName(name: string | DocumentFragment): this {
     MainWindowRow.setText(this.nameEl, name);
@@ -1546,6 +1550,28 @@ class MainWindowRow extends Setting {
     }
     configure(this.dropdown);
     return this;
+  }
+
+  public override addToggle(
+    configure: (toggle: ToggleComponent) => unknown,
+  ): this {
+    if (!this.toggle) {
+      const toggle = new ToggleComponent(this.controlEl);
+      // As Obsidian's: a redraw that sets the value calls nothing.
+      vi.spyOn(toggle, "onChange").mockImplementation((callback) => {
+        this.flipped = callback;
+        return toggle;
+      });
+      this.toggle = toggle;
+    }
+    configure(this.toggle);
+    return this;
+  }
+
+  /** The user flips the toggle. */
+  public flip(value: boolean): void {
+    this.toggle?.setValue(value);
+    void this.flipped?.(value);
   }
 
   /** The user chooses an option, as from the dropdown's list. */
@@ -2699,6 +2725,138 @@ describe("default profile and profile order of this device", () => {
       }
     },
   );
+});
+
+describe("program icon row", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    document.body.replaceChildren();
+  });
+
+  /** The whole settings tab, drawn as Obsidian draws it. */
+  async function drawSettingsTab(initial: boolean) {
+    const i18n = createInstance();
+    await i18n.init({
+      lng: "en",
+      resources: { en: { asset, translation: en } },
+    });
+    const rows = captureMainWindowRows(),
+      context = await pythonSettingsContext();
+    Object.assign(context, {
+      localSettings: {
+        value: LocalSettings.fix({ lastReadChangelogVersion: "0.0.0" }).value,
+      },
+      version: null,
+    });
+    Object.assign(context.language, {
+      onChangeLanguage: { listen: vi.fn().mockReturnValue(vi.fn()) },
+      value: i18n,
+    });
+    vi.spyOn(context.settings, "mutate").mockImplementation(async (mutate) => {
+      const value = cloneAsWritable(context.settings.value);
+      await mutate(value);
+      Object.assign(context.settings, { value });
+    });
+    await context.settings.mutate((settingsM) => {
+      settingsM.showProgramIcon = initial;
+    });
+    const write = vi.spyOn(context.settings, "write");
+    const tab = new LoadedSettingTab(context, loadDocumentations(context));
+    document.body.append(tab.containerEl);
+    tab.load();
+    const named = (name: string): MainWindowRow => {
+        const row = rows.get(name);
+        if (!row) throw new Error(`Missing row ${name}`);
+        return row;
+      },
+      row = named(i18n.t("settings.program-icon")),
+      { reset, toggle } = row;
+    if (!reset) throw new Error("Missing reset button");
+    if (!toggle) throw new Error("Missing toggle");
+    return { context, i18n, named, reset, row, tab, toggle, write };
+  }
+
+  it("comes right after Program status, in the Interface section", async () => {
+    const { i18n, named, row, tab } = await drawSettingsTab(true);
+    try {
+      expect(row.settingEl.previousElementSibling).toBe(
+        named(i18n.t("settings.tab-status")).settingEl,
+      );
+      let heading = row.settingEl.previousElementSibling;
+      while (heading && heading.tagName !== "H2") {
+        heading = heading.previousElementSibling;
+      }
+      expect(heading?.textContent).toBe(en.settings.interface);
+    } finally {
+      tab.dispose();
+    }
+  });
+
+  it("has its name and a description that says when detection starts and where OSC 7501 works", async () => {
+    const { row, tab } = await drawSettingsTab(true);
+    try {
+      expect(row.nameEl.textContent).toBe("Program icon");
+      expect(row.descEl.textContent).toBe(
+        "Shows the logo of the program that runs in a terminal on its tab, for the programs the plugin has a logo for. On macOS and Linux the program is detected in terminals opened after this is turned on. Everywhere, a program can name itself with OSC 7501 while Program status is shown.",
+      );
+      expect(row.reset?.extraSettingsEl.parentElement).toBe(row.controlEl);
+    } finally {
+      tab.dispose();
+    }
+  });
+
+  it.each([true, false])("shows the stored value %s", async (value) => {
+    const { tab, toggle } = await drawSettingsTab(value);
+    try {
+      expect(toggle.getValue()).toBe(value);
+    } finally {
+      tab.dispose();
+    }
+  });
+
+  it.each([true, false])(
+    "stores %s when it is flipped to it, and saves",
+    async (value) => {
+      const { context, row, tab, write } = await drawSettingsTab(!value);
+      try {
+        row.flip(value);
+        await vi.waitFor(() => {
+          expect(context.settings.value.showProgramIcon).toBe(value);
+          expect(write).toHaveBeenCalled();
+        });
+      } finally {
+        tab.dispose();
+      }
+    },
+  );
+
+  it("resets to on, the default", async () => {
+    const { context, reset, tab, toggle } = await drawSettingsTab(false);
+    try {
+      expect(Settings.DEFAULT.showProgramIcon).toBe(true);
+      reset.extraSettingsEl.click();
+      await vi.waitFor(() => {
+        expect(context.settings.value.showProgramIcon).toBe(true);
+        expect(toggle.getValue()).toBe(true);
+      });
+    } finally {
+      tab.dispose();
+    }
+  });
+
+  it("is no experiment: the Experimental section stays away", async () => {
+    const { tab } = await drawSettingsTab(true);
+    try {
+      expect(
+        Array.from(
+          tab.containerEl.querySelectorAll("h2"),
+          (h2) => h2.textContent,
+        ),
+      ).not.toContain(en.settings.experimental);
+    } finally {
+      tab.dispose();
+    }
+  });
 });
 
 describe("program status row", () => {
