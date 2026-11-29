@@ -279,10 +279,11 @@ export class DragAndDropAddon implements ITerminalAddon {
   // What follows it in a record of the input mode of the Windows console,
   // which ConPTY asks for, when the record is of a key that types nothing:
   // one that comes up, whose fourth field (key down) is 0, or Shift,
-  // Control, Alt or a Windows key going down, whose first field (virtual
-  // key) is 16, 17, 18, 91 or 92 and whose third (character) is 0.
+  // Control, Alt, a Windows key, the menu key, Caps Lock, Num Lock or Scroll
+  // Lock going down, whose first field (virtual key) is 16, 17, 18, 91, 92,
+  // 93, 20, 144 or 145 and whose third (character) is 0.
   static readonly #WIN32_UNTYPED_KEY =
-    /^\[(?:\d+;\d+;\d+;0|(?:16|17|18|91|92);\d+;0;1);\d+;\d+_$/u;
+    /^\[(?:\d+;\d+;\d+;0|(?:16|17|18|20|91|92|93|144|145);\d+;0;1);\d+;\d+_$/u;
 
   readonly #disposer = new Functions({ async: false, settled: true });
   // Set by `dispose()`: nothing would remove listeners added after it.
@@ -415,7 +416,8 @@ export class DragAndDropAddon implements ITerminalAddon {
    * nothing, in the input mode of the Windows console: one record, or two for
    * a character beyond 16 bits. Releasing a key types nothing, as releasing
    * Shift or Control after a drag does, and neither does pressing a modifier
-   * by itself, for which xterm.js sends nothing outside that mode.
+   * by itself, for which xterm.js sends nothing outside that mode. Neither
+   * does pressing Caps Lock, Num Lock, Scroll Lock or the menu key by itself.
    * `CustomKeyEventHandlerAddon` writes these records itself, so xterm.js
    * tells no key for them, nor for the records of a key that types.
    */

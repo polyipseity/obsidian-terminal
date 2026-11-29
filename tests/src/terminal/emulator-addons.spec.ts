@@ -4438,6 +4438,14 @@ describe("DragAndDropAddon", () => {
     ["F3", "\u001bOR"],
     ["a key as the kitty protocol writes it", "\u001b[97;5u"],
     ["a key as the Windows console writes it", "\u001b[65;30;97;1;0;1_"],
+    [
+      "Insert as the Windows console writes it, a key without a character",
+      "\u001b[45;82;0;1;256;1_",
+    ],
+    [
+      "a record of Caps Lock that carries a character",
+      "\u001b[20;58;97;1;128;1_",
+    ],
     // In one write, the letter that comes with Shift is still typed.
     [
       "Shift and a letter as the Windows console writes them",
@@ -4512,6 +4520,17 @@ describe("DragAndDropAddon", () => {
     ["Alt is pressed by itself", "\u001b[18;56;0;1;2;1_"],
     ["Shift is pressed by itself with Control held", "\u001b[16;42;0;1;24;1_"],
     ["the Windows key is pressed by itself", "\u001b[91;0;0;1;256;1_"],
+    // The lock keys and the menu key type nothing either; the records are
+    // those of the real app.
+    ["Caps Lock is pressed by itself", "\u001b[20;58;0;1;128;1_"],
+    ["the menu key is pressed by itself", "\u001b[93;0;0;1;256;1_"],
+    [
+      "the menu key is pressed by itself with Caps Lock on",
+      "\u001b[93;0;0;1;384;1_",
+    ],
+    ["Num Lock is pressed by itself", "\u001b[144;69;0;1;0;1_"],
+    ["Scroll Lock is pressed by itself", "\u001b[145;70;0;1;0;1_"],
+    ["Shift is pressed by itself with Caps Lock on", "\u001b[16;42;0;1;144;1_"],
   ])(
     "still pastes a drop when %s while it waits, as the Windows console writes it",
     async (_name, data) => {
