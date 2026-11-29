@@ -1963,7 +1963,9 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
   /** `code`s of the clipboard chord keys whose keydown went to the browser. */
   readonly #clipboardChordCodes = new Set<string>();
   /** Keys whose key-down record was sent and whose key-up was not yet: a
-   * key-up is sent only for these. By physical key, see `win32KeyId`. */
+   * key-up is sent only for these. By physical key, see `win32KeyId`. A
+   * key held through `DECRST 9001` and `DECSET 9001` keeps its entry; a
+   * keyup while the mode is off removes it. Only disposal clears it. */
   readonly #win32SentKeyDowns = new Set<string>();
 
   public constructor(
@@ -1986,6 +1988,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
     this.#terminal = null;
     this.#win32InputMode = null;
     this.#resetWin32InputMode();
+    this.#win32SentKeyDowns.clear();
   }
 
   #handleEvent(event: KeyboardEvent): boolean {
@@ -1994,6 +1997,19 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
     // Guard: addon uninitialized or disposed
     if (!terminal) {
       return true;
+    }
+
+    // A key released while Win32 input mode is off has no key-up left to
+    // send once the mode is back. The id is the one `#encodeWin32` uses.
+    const win32InputMode = this.#win32InputMode;
+    if (
+      event.type === "keyup" &&
+      !this.#win32InputModeActive &&
+      win32InputMode
+    ) {
+      this.#win32SentKeyDowns.delete(
+        win32KeyId(event, win32InputMode.virtualKey(event)),
+      );
     }
 
     // Block during IME composition so the input method operates unimpeded.
@@ -2278,7 +2294,6 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
     this.#clipboardChordCodes.clear();
     this.#altNumpad = "none";
     this.#altNumpadCodes.clear();
-    this.#win32SentKeyDowns.clear();
   }
 
   #matches(event: KeyboardEvent, mapping: Settings.Keymapping): boolean {

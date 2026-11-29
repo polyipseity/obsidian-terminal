@@ -360,6 +360,17 @@ describe("CustomKeyEventHandlerAddon", () => {
     ]);
   });
 
+  it("sends no keyup for an Alt that went down elsewhere", () => {
+    // Alt+Tab back into a focused terminal: only Alt's keyup arrives.
+    setupWin32InputMode();
+    triggerCsi("?", "h", [9001]);
+
+    expect(
+      dispatch({ code: "AltLeft", key: "Alt", keyCode: 18, type: "keyup" }),
+    ).toEqual({ cancelled: true, result: false });
+    expect(inputSpy).not.toHaveBeenCalled();
+  });
+
   it("sends one keyup after a repeated keydown, and no second one", () => {
     setupWin32InputMode();
     triggerCsi("?", "h", [9001]);
@@ -389,34 +400,68 @@ describe("CustomKeyEventHandlerAddon", () => {
     expect(inputSpy).not.toHaveBeenCalled();
   });
 
-  it.each([{ end: "DECRST" }, { end: "disposal" }])(
-    "forgets the sent keydowns when the mode ends by $end",
-    ({ end }) => {
-      const addon = setupWin32InputMode();
-      triggerCsi("?", "h", [9001]);
-      const a = { code: "KeyA", key: "a", keyCode: 65 };
-      dispatch(a);
-      if (end === "DECRST") {
-        triggerCsi("?", "l", [9001]);
-      } else {
-        addon.dispose();
-        // Reactivate the same addon to verify disposal cleared its state.
-        const mock = createMockTerminal();
-        addon.activate(mock.terminal);
-        handler = mock.getHandler();
-        inputSpy = mock.inputSpy;
-        triggerCsi = mock.triggerCsi;
-      }
-      triggerCsi("?", "h", [9001]);
-      inputSpy.mockClear();
+  it("sends the keyup of a key held through DECRST and DECSET 9001", () => {
+    // OpenConsole passes a client's `DECRST 9001` through and sets the mode
+    // again right after it, often while Enter, q or Ctrl+C is still held.
+    setupWin32InputMode();
+    triggerCsi("?", "h", [9001]);
+    const a = { code: "KeyA", key: "a", keyCode: 65 };
+    dispatch(a);
+    triggerCsi("?", "l", [9001]);
+    triggerCsi("?", "h", [9001]);
+    inputSpy.mockClear();
 
-      expect(dispatch({ ...a, type: "keyup" })).toEqual({
-        cancelled: true,
-        result: false,
-      });
-      expect(inputSpy).not.toHaveBeenCalled();
-    },
-  );
+    expect(dispatch({ ...a, type: "keyup" })).toEqual({
+      cancelled: true,
+      result: false,
+    });
+    expect(inputSpy).toHaveBeenCalledExactlyOnceWith(
+      "\x1b[65;30;97;0;0;1_",
+      true,
+    );
+  });
+
+  it("forgets a key released while the mode was off", () => {
+    setupWin32InputMode();
+    triggerCsi("?", "h", [9001]);
+    const a = { code: "KeyA", key: "a", keyCode: 65 };
+    dispatch(a);
+    inputSpy.mockClear();
+    triggerCsi("?", "l", [9001]);
+    expect(dispatch({ ...a, type: "keyup" })).toEqual({
+      cancelled: false,
+      result: true,
+    });
+    triggerCsi("?", "h", [9001]);
+
+    // A second keyup of the key finds no entry left behind.
+    expect(dispatch({ ...a, type: "keyup" })).toEqual({
+      cancelled: true,
+      result: false,
+    });
+    expect(inputSpy).not.toHaveBeenCalled();
+  });
+
+  it("forgets the sent keydowns when the addon is disposed", () => {
+    const addon = setupWin32InputMode();
+    triggerCsi("?", "h", [9001]);
+    const a = { code: "KeyA", key: "a", keyCode: 65 };
+    dispatch(a);
+    addon.dispose();
+    // Reactivate the same addon to verify disposal cleared its state.
+    const mock = createMockTerminal();
+    addon.activate(mock.terminal);
+    handler = mock.getHandler();
+    inputSpy = mock.inputSpy;
+    triggerCsi = mock.triggerCsi;
+    triggerCsi("?", "h", [9001]);
+
+    expect(dispatch({ ...a, type: "keyup" })).toEqual({
+      cancelled: true,
+      result: false,
+    });
+    expect(inputSpy).not.toHaveBeenCalled();
+  });
 
   it("keeps the sent keydowns across a repeated DECSET 9001", () => {
     setupWin32InputMode();
