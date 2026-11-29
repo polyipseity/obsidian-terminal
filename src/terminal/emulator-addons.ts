@@ -1114,10 +1114,16 @@ export namespace FollowThemeAddon {
     readonly enabled?: () => boolean;
 
     /**
+     * When set, this variable is used as the background. Default: the
+     * background of the pane the terminal sits in, falling back to
+     * `--background-primary`.
+     */
+    readonly bgVar?: string;
+
+    /**
      * CSS custom properties to read. If a value is itself another var(), we
      * resolve it by delegating to the browser.
      */
-    readonly bgVar?: string; // Default: --background-primary
     readonly fgVar?: string; // Default: --text-normal
     readonly accentVar?: string; // Default: --interactive-accent
 
@@ -1156,6 +1162,19 @@ export class FollowThemeAddon implements ITerminalAddon {
   static readonly #COLOR_ALPHA_OPAQUE = 1;
   static readonly #COLOR_ALPHA_MIN = 0;
   static readonly #COLOR_ALPHA_MAX = 1;
+
+  // Computed `background-color` values of an element that paints nothing
+  static readonly #UNPAINTED_BACKGROUNDS: ReadonlySet<string> = new Set([
+    "",
+    "transparent",
+    "rgba(0, 0, 0, 0)",
+  ]);
+
+  // A computed sRGB colour as Chromium serialises it
+  static readonly #COMPUTED_RGB_REGEX =
+    /^(?<fn>rgba?)\((?<red>\d+(?:\.\d+)?), (?<green>\d+(?:\.\d+)?), (?<blue>\d+(?:\.\d+)?)(?:, (?<alpha>\d+(?:\.\d+)?))?\)$/u;
+
+  static readonly #COLOR_CHANNEL_MAX = 255;
 
   static readonly #COLOR_BLACK: FollowThemeAddon.RGBA = {
     alpha: 1,
@@ -1201,6 +1220,8 @@ export class FollowThemeAddon implements ITerminalAddon {
 
   readonly #disposer = new Functions({ async: false, settled: true });
   #lastThemeKey = "";
+  // The resolved background the theme in effect was derived from
+  #lastBackground: string | null = null;
   #terminal: Terminal | null = null;
 
   public constructor(
@@ -1245,6 +1266,38 @@ export class FollowThemeAddon implements ITerminalAddon {
     })();
 
     return resolved === "" ? null : resolved;
+  }
+
+  /**
+   * Parses `rgb(r, g, b)` / `rgba(r, g, b, a)` exactly as a computed sRGB
+   * colour is serialised, without touching the DOM. Any other syntax, or a
+   * number out of range, gives `null`.
+   */
+  static #parseComputedRgb(raw: string): FollowThemeAddon.RGBA | null {
+    const groups = FollowThemeAddon.#COMPUTED_RGB_REGEX.exec(raw)?.groups;
+    if (groups === undefined) {
+      return null;
+    }
+    const alphaText = groups["alpha"],
+      color: FollowThemeAddon.RGBA = {
+        alpha:
+          alphaText === undefined
+            ? FollowThemeAddon.#COLOR_ALPHA_OPAQUE
+            : Number(alphaText),
+        blue: Number(groups["blue"]),
+        green: Number(groups["green"]),
+        red: Number(groups["red"]),
+      };
+    if (
+      (groups["fn"] === "rgba") !== (alphaText !== undefined) ||
+      color.alpha > FollowThemeAddon.#COLOR_ALPHA_MAX ||
+      [color.red, color.green, color.blue].some(
+        (channel) => channel > FollowThemeAddon.#COLOR_CHANNEL_MAX,
+      )
+    ) {
+      return null;
+    }
+    return color;
   }
 
   static #toCss(color: FollowThemeAddon.RGBA): string {
@@ -1370,11 +1423,21 @@ export class FollowThemeAddon implements ITerminalAddon {
       doUpdate = (): void => {
         this.#update();
       },
-      // Keep in sync with app CSS/theme changes (no throttling)
+      // Keep in sync with app CSS/theme changes (`css-change`, no throttling),
+      // with tabs moving between panes (`layout-change`), which can put the
+      // terminal on another background, and with moves to another window.
+      // Obsidian runs `onWindowMigrated` on an animation that `app.css`
+      // defines, so the new window's styles have applied by then.
       // Obsidian already takes care of system-level theme changes
-      ref = workspace.on("css-change", doUpdate);
+      cssRef = workspace.on("css-change", doUpdate),
+      layoutRef = workspace.on("layout-change", () => {
+        this.#updateIfMoved();
+      }),
+      unfollow = this.element.onWindowMigrated(doUpdate);
     this.#disposer.push(() => {
-      workspace.offref(ref);
+      workspace.offref(cssRef);
+      workspace.offref(layoutRef);
+      unfollow();
     });
 
     revealPrivateFilter<[$App]>()(
@@ -1402,6 +1465,7 @@ export class FollowThemeAddon implements ITerminalAddon {
   public refresh(force = false): void {
     if (force) {
       this.#lastThemeKey = "";
+      this.#lastBackground = null;
     }
     this.#update();
   }
@@ -1415,20 +1479,39 @@ export class FollowThemeAddon implements ITerminalAddon {
   // Private instance methods (after public members)
   // -------------------------------------------------------------------------
 
-  #update(): void {
-    if (this.#terminal === null) {
-      return;
-    }
-
+  /**
+   * The terminal to theme, or `null` before activation, after disposal and
+   * while the addon is not enabled.
+   */
+  #target(): Terminal | null {
+    const terminal = this.#terminal;
     // When provided, only apply if enabled() returns true
-    if (typeof this.opts.enabled === "function" && !this.opts.enabled()) {
+    if (
+      terminal === null ||
+      (typeof this.opts.enabled === "function" && !this.opts.enabled())
+    ) {
+      return null;
+    }
+    return terminal;
+  }
+
+  /**
+   * Derives the theme and writes it when it changed. `background` is the
+   * resolved background, when the caller has resolved it already.
+   */
+  #update(background?: string): void {
+    const terminal = this.#target();
+    if (terminal === null) {
       return;
     }
 
-    const next = this.#computeTheme();
+    const resolved = background ?? this.#resolveBackground(),
+      next = this.#computeTheme(resolved);
     if (next === null) {
       return;
     }
+    // Only a background that a theme was derived from counts as applied
+    this.#lastBackground = resolved;
 
     // No-op if unchanged
     const key = FollowThemeAddon.#themeKey(next);
@@ -1438,8 +1521,8 @@ export class FollowThemeAddon implements ITerminalAddon {
     this.#lastThemeKey = key;
 
     // Ensure a new object so the terminal notices the change
-    this.#terminal.options.theme = {
-      ...(this.#terminal.options.theme ?? {}),
+    terminal.options.theme = {
+      ...(terminal.options.theme ?? {}),
       background: next.background,
       cursor: next.cursor,
       foreground: next.foreground,
@@ -1448,10 +1531,31 @@ export class FollowThemeAddon implements ITerminalAddon {
   }
 
   /**
-   * Derive an xterm theme from host CSS variables. Returns `null` if
-   * nothing useful is computed.
+   * On a layout change, which can move the terminal to a pane of another
+   * background and changes nothing else of the theme: resolves the
+   * background alone, and derives the rest only when the background differs
+   * from the one the theme in effect was derived from.
    */
-  #computeTheme(): {
+  #updateIfMoved(): void {
+    if (this.#target() === null) {
+      return;
+    }
+    const background = this.#resolveBackground();
+    if (background !== this.#lastBackground) {
+      this.#update(background);
+    }
+  }
+
+  /**
+   * Derive an xterm theme from the host: the background from `bgStr`, as
+   * {@link #resolveBackground} gives it, and foreground and accent from CSS
+   * variables on `body`. Returns `null` if nothing useful is computed: no
+   * background, or a transparent one while the foreground is unset too,
+   * which is a window whose stylesheets have not loaded yet. A transparent
+   * background a theme sets on purpose comes with a foreground and is
+   * written.
+   */
+  #computeTheme(bgStr: string): {
     readonly background: string;
     readonly cursor: string;
     readonly foreground: string;
@@ -1464,11 +1568,9 @@ export class FollowThemeAddon implements ITerminalAddon {
       return null;
     }
 
-    const bgVar = this.opts.bgVar ?? FollowThemeAddon.#DEFAULT_BG_VAR,
-      fgVar = this.opts.fgVar ?? FollowThemeAddon.#DEFAULT_FG_VAR,
+    const fgVar = this.opts.fgVar ?? FollowThemeAddon.#DEFAULT_FG_VAR,
       accentVar = this.opts.accentVar ?? FollowThemeAddon.#DEFAULT_ACCENT_VAR,
       // Resolve CSS variables to final, computed css color strings
-      bgStr = FollowThemeAddon.#resolveCssColor(bgVar, body)?.trim() ?? "",
       fgVarStr = FollowThemeAddon.#resolveCssColor(fgVar, body)?.trim() ?? "",
       accentStr =
         FollowThemeAddon.#resolveCssColor(accentVar, body)?.trim() ?? "",
@@ -1476,6 +1578,16 @@ export class FollowThemeAddon implements ITerminalAddon {
       bg = this.#toRGBA(bgStr);
     if (bg === null) {
       // Cannot theme without background
+      return null;
+    }
+    if (
+      bg.alpha <= FollowThemeAddon.#COLOR_ALPHA_MIN &&
+      (this.#toRGBA(fgVarStr)?.alpha ?? FollowThemeAddon.#COLOR_ALPHA_MIN) <=
+        FollowThemeAddon.#COLOR_ALPHA_MIN
+    ) {
+      // Transparent background and no foreground: the window's stylesheets
+      // have not loaded (a `layout-change` in a pop-out window just opened).
+      // Written, it would leave the terminal see-through.
       return null;
     }
 
@@ -1522,6 +1634,80 @@ export class FollowThemeAddon implements ITerminalAddon {
       foreground: FollowThemeAddon.#toCss(fg),
       selectionBackground: FollowThemeAddon.#toCss(selection),
     };
+  }
+
+  /**
+   * The background the terminal is painted on. Obsidian paints panes by
+   * class (sidebars with `--background-secondary`) without remapping
+   * `--background-primary` inside them, so the painted colour is read.
+   *
+   * Walks from the terminal's element up to `<html>`, reading the computed
+   * `background-color` of each element. Elements that paint nothing are
+   * skipped; translucent ones are kept and blended, from the base outward,
+   * over the first opaque one. The result is that opaque colour, which is
+   * what the user sees behind the terminal while xterm drops the alpha.
+   * Computed `rgb(…)` / `rgba(…)` values are parsed as they are, without
+   * adding an element to the document; any other syntax goes through the
+   * browser.
+   *
+   * Falls back to `bgVar` (default `--background-primary`) resolved on
+   * `body`, as before and passed on verbatim, when the caller names a
+   * variable, when nothing behind the terminal is opaque, when a colour on
+   * the way cannot be parsed (it may be opaque, so it is not skipped), when
+   * the element is not in a window, or when the walk meets a translucent pane
+   * while the terminal allows transparency (a see-through terminal stays
+   * see-through). A transparent colour in a syntax that cannot be parsed
+   * (`color(srgb … / 0)`, `oklch(… / 0)`) is not recognised as painting
+   * nothing, so it also ends in the fallback.
+   */
+  #resolveBackground(): string {
+    const {
+        element,
+        opts: { bgVar },
+      } = this,
+      { defaultView: view, body } = element.ownerDocument,
+      fallback = (): string =>
+        FollowThemeAddon.#resolveCssColor(
+          bgVar ?? FollowThemeAddon.#DEFAULT_BG_VAR,
+          body,
+        )?.trim() ?? "";
+    if (bgVar !== undefined || view === null || !element.isConnected) {
+      return fallback();
+    }
+
+    const seeThrough = this.#terminal?.options.allowTransparency === true,
+      // Mutable: translucent layers met on the way up, nearest first.
+      layers: FollowThemeAddon.RGBA[] = [];
+    // Mutable: the walk's cursor, from the terminal's element up.
+    let current: HTMLElement | null = element;
+    while (current !== null) {
+      const raw = view.getComputedStyle(current).backgroundColor;
+      current = current.parentElement;
+      if (FollowThemeAddon.#UNPAINTED_BACKGROUNDS.has(raw)) {
+        continue;
+      }
+      const color =
+        FollowThemeAddon.#parseComputedRgb(raw) ?? this.#toRGBA(raw);
+      if (color === null) {
+        return fallback();
+      }
+      if (color.alpha >= FollowThemeAddon.#COLOR_ALPHA_OPAQUE) {
+        return FollowThemeAddon.#toCss(
+          layers.reduceRight(
+            (behind, layer) =>
+              FollowThemeAddon.#mix(layer, behind, layer.alpha),
+            color,
+          ),
+        );
+      }
+      if (color.alpha > FollowThemeAddon.#COLOR_ALPHA_MIN) {
+        if (seeThrough) {
+          return fallback();
+        }
+        layers.push(color);
+      }
+    }
+    return fallback();
   }
 
   // --- Color utilities (WCAG aware) ----------------------------------------

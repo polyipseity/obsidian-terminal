@@ -5992,10 +5992,574 @@ describe("DragAndDropAddon", () => {
   });
 });
 
-describe("FollowThemeAddon.refresh", () => {
-  it("is callable after activate", () => {
-    expect(FollowThemeAddon.prototype).toHaveProperty("refresh");
-    expect(typeof FollowThemeAddon.prototype.refresh).toBe("function");
+describe("FollowThemeAddon", () => {
+  // Colours are `rgb(…)` / `rgba(…)` only: happy-dom does not normalise hex
+  // or names, which the addon cannot read.
+  const PRIMARY = "rgb(10, 20, 30)",
+    TEXT = "rgb(200, 210, 220)",
+    ACCENT = "rgb(120, 60, 255)",
+    PANE = "rgb(40, 50, 60)",
+    OTHER_PANE = "rgb(70, 80, 90)",
+    // A colour of a syntax that the addon cannot parse, as `color-mix` gives.
+    UNREADABLE = "color(srgb 0.1 0.2 0.3)",
+    VARIABLES = [
+      "--background-primary",
+      "--background-secondary",
+      "--interactive-accent",
+      "--text-normal",
+    ] as const;
+
+  /** A pane of the workspace and its `.view-content`, which paints nothing. */
+  interface Pane {
+    readonly content: HTMLElement;
+    readonly element: HTMLElement;
+  }
+
+  /** What a test drives: the addon, its terminal, and the stubbed workspace. */
+  interface Bed {
+    readonly addon: FollowThemeAddon;
+    /** Runs the handlers of the workspace event `name` still registered. */
+    readonly fire: (name: string) => void;
+    /** Tells the addon that its element moved to the window it is in now. */
+    readonly migrate: () => void;
+    readonly offref: Mock<(ref: object) => void>;
+    readonly on: Mock<(name: string, callback: () => void) => object>;
+    readonly onWindowMigrated: Mock<
+      (follower: (win: Window) => unknown) => () => void
+    >;
+    /** Every ref `on` returned, in order. */
+    readonly refs: readonly object[];
+    readonly terminal: Terminal;
+    /** Every function `onWindowMigrated` returned, in order. */
+    readonly unfollows: readonly Mock<() => void>[];
+  }
+
+  // Every addon a test made, disposed after it.
+  const addons: FollowThemeAddon[] = [],
+    // Every element a test put in the main document, removed after it.
+    placed: HTMLElement[] = [];
+
+  /** Sets the theme variables of a window on its `body`. */
+  function setVariables(
+    body: HTMLElement,
+    variables: Readonly<Record<string, string>>,
+  ): void {
+    for (const [name, value] of Object.entries(variables)) {
+      body.style.setProperty(name, value);
+    }
+  }
+
+  /** A pane painted `color` (none for `""`), put in `parent`. */
+  function pane(color: string, parent: HTMLElement = document.body): Pane {
+    const doc = parent.ownerDocument,
+      element = parent.appendChild(doc.createElement("div")),
+      content = element.appendChild(doc.createElement("div"));
+    element.style.backgroundColor = color;
+    content.classList.add("view-content");
+    if (parent === document.body) {
+      placed.push(element);
+    }
+    return { content, element };
+  }
+
+  /** The element of a terminal view, put in `parent`. */
+  function terminalElement(parent: HTMLElement): HTMLElement {
+    const element = parent.appendChild(
+      parent.ownerDocument.createElement("div"),
+    );
+    element.classList.add("terminal:terminal");
+    if (parent === document.body) {
+      placed.push(element);
+    }
+    return element;
+  }
+
+  /** A window of its own in a frame, as a pop-out window is. */
+  function popoutDocument(parent: HTMLElement): Document {
+    const frame = parent.appendChild(document.createElement("iframe")),
+      { contentDocument } = frame;
+    if (
+      !contentDocument ||
+      contentDocument.defaultView === null ||
+      contentDocument.defaultView === document.defaultView
+    ) {
+      throw new Error("no window of its own for the pop-out");
+    }
+    return contentDocument;
+  }
+
+  /**
+   * Makes the main window report `raw` as the computed background of
+   * `target`, as a browser that serialises it so would; every other element
+   * and property reads as before.
+   */
+  function serializeBackground(target: HTMLElement, raw: string): void {
+    const original = window.getComputedStyle.bind(window);
+    vi.spyOn(window, "getComputedStyle").mockImplementation(
+      (element, pseudo) => {
+        const style = original(element, pseudo);
+        return element === target
+          ? new Proxy(style, {
+              get: (styles, key): unknown =>
+                key === "backgroundColor"
+                  ? raw
+                  : Reflect.get(styles, key, styles),
+            })
+          : style;
+      },
+    );
+  }
+
+  /**
+   * Activates an addon for `element` on a stubbed workspace. Obsidian gives
+   * every element `onWindowMigrated`; happy-dom does not, so it is stubbed.
+   */
+  function createBed(
+    element: HTMLElement,
+    options: FollowThemeAddon.Options = {},
+    terminalOptions: { readonly allowTransparency?: boolean } = {},
+  ): Bed {
+    const handlers = new Map<
+        object,
+        { readonly callback: () => void; readonly name: string }
+      >(),
+      refs: object[] = [],
+      on = vi.fn((name: string, callback: () => void): object => {
+        // Told apart by `index` too: matchers compare refs by their fields.
+        const ref = { index: refs.length, name };
+        handlers.set(ref, { callback, name });
+        refs.push(ref);
+        return ref;
+      }),
+      offref = vi.fn((ref: object): void => {
+        handlers.delete(ref);
+      }),
+      followers = new Set<(win: Window) => unknown>(),
+      unfollows: Mock<() => void>[] = [],
+      onWindowMigrated = vi.fn(
+        (follower: (win: Window) => unknown): (() => void) => {
+          followers.add(follower);
+          const unfollow = vi.fn((): void => {
+            followers.delete(follower);
+          });
+          unfollows.push(unfollow);
+          return unfollow;
+        },
+      ),
+      context = {
+        app: { setAccentColor: vi.fn(), workspace: { offref, on } },
+        language: { value: { t: vi.fn(() => "") } },
+      } as unknown as PluginContext,
+      terminal = {
+        options: { theme: {}, ...terminalOptions },
+      } as unknown as Terminal,
+      addon = new FollowThemeAddon(context, element, options);
+    Object.assign(element, { onWindowMigrated });
+    addons.push(addon);
+    addon.activate(terminal);
+    return {
+      addon,
+      fire: (name): void => {
+        for (const handler of [...handlers.values()]) {
+          if (handler.name === name) {
+            handler.callback();
+          }
+        }
+      },
+      migrate: (): void => {
+        const win = element.ownerDocument.defaultView;
+        if (win === null) {
+          throw new Error("the element is in no window");
+        }
+        for (const follower of [...followers]) {
+          follower(win);
+        }
+      },
+      offref,
+      on,
+      onWindowMigrated,
+      refs,
+      terminal,
+      unfollows,
+    };
+  }
+
+  beforeEach(() => {
+    setVariables(document.body, {
+      "--background-primary": PRIMARY,
+      "--interactive-accent": ACCENT,
+      "--text-normal": TEXT,
+    });
+  });
+
+  afterEach(() => {
+    for (const addon of addons.splice(0)) {
+      addon.dispose();
+    }
+    for (const element of placed.splice(0)) {
+      element.remove();
+    }
+    for (const name of VARIABLES) {
+      document.body.style.removeProperty(name);
+    }
+    vi.restoreAllMocks();
+  });
+
+  describe("refresh", () => {
+    it("is callable after activate", () => {
+      expect(FollowThemeAddon.prototype).toHaveProperty("refresh");
+      expect(typeof FollowThemeAddon.prototype.refresh).toBe("function");
+    });
+  });
+
+  it("takes the background of the pane it sits in", () => {
+    const bed = createBed(terminalElement(pane(PANE).content));
+
+    expect(bed.terminal.options.theme?.background).toBe(PANE);
+  });
+
+  it("falls back to --background-primary when no ancestor paints one", () => {
+    const bed = createBed(terminalElement(pane("").content));
+
+    expect(bed.terminal.options.theme?.background).toBe(PRIMARY);
+  });
+
+  it("skips ancestors that paint nothing", () => {
+    const outer = pane(PANE),
+      transparent = pane("transparent", outer.content),
+      clear = pane("rgba(0, 0, 0, 0)", transparent.content),
+      bed = createBed(terminalElement(clear.content));
+
+    expect(bed.terminal.options.theme?.background).toBe(PANE);
+  });
+
+  it("blends a translucent pane over the opaque one behind it", () => {
+    const base = pane("rgb(200, 100, 0)"),
+      layer = pane("rgba(0, 0, 0, 0.5)", base.content),
+      bed = createBed(terminalElement(layer.content));
+
+    expect(bed.terminal.options.theme?.background).toBe("rgb(100, 50, 0)");
+  });
+
+  it("blends translucent panes from the opaque one outward", () => {
+    // Black over the base first, then white over that: the reverse order
+    // would give rgb(64, 64, 64).
+    const base = pane("rgb(0, 0, 0)"),
+      outer = pane("rgba(0, 0, 0, 0.5)", base.content),
+      inner = pane("rgba(255, 255, 255, 0.5)", outer.content),
+      bed = createBed(terminalElement(inner.content));
+
+    expect(bed.terminal.options.theme?.background).toBe("rgb(128, 128, 128)");
+  });
+
+  it("blends a translucent pane when the terminal does not allow transparency", () => {
+    const base = pane("rgb(200, 100, 0)"),
+      layer = pane("rgba(0, 0, 0, 0.5)", base.content),
+      bed = createBed(
+        terminalElement(layer.content),
+        {},
+        { allowTransparency: false },
+      );
+
+    // xterm drops the alpha then, so the blend is what the user sees.
+    expect(bed.terminal.options.theme?.background).toBe("rgb(100, 50, 0)");
+  });
+
+  it("keeps a translucent pane see-through when the terminal allows transparency", () => {
+    setVariables(document.body, {
+      "--background-primary": "rgba(10, 20, 30, 0.5)",
+    });
+    const base = pane("rgb(200, 100, 0)"),
+      layer = pane("rgba(0, 0, 0, 0.5)", base.content),
+      bed = createBed(
+        terminalElement(layer.content),
+        {},
+        { allowTransparency: true },
+      );
+
+    expect(bed.terminal.options.theme?.background).toBe(
+      "rgba(10, 20, 30, 0.5)",
+    );
+  });
+
+  it("reads painted panes without adding elements to the document", () => {
+    const base = pane(PANE),
+      layer = pane("rgba(0, 0, 0, 0.5)", base.content),
+      bed = createBed(terminalElement(layer.content)),
+      before = bed.terminal.options.theme,
+      appendChild = vi.spyOn(document.body, "appendChild");
+
+    bed.fire("layout-change");
+
+    expect(appendChild).not.toHaveBeenCalled();
+    expect(bed.terminal.options.theme).toBe(before);
+  });
+
+  it("still reads a pane colour serialised another way", () => {
+    const where = pane(PANE),
+      element = terminalElement(where.content);
+    serializeBackground(where.element, "rgb(40,50,60)");
+    const bed = createBed(element),
+      appendChild = vi.spyOn(document.body, "appendChild");
+
+    expect(bed.terminal.options.theme?.background).toBe(PANE);
+
+    // Read by the browser, through an element of its own.
+    bed.fire("layout-change");
+
+    expect(appendChild).toHaveBeenCalled();
+  });
+
+  it("keeps today's value when nothing behind is opaque", () => {
+    const outer = pane("rgba(0, 0, 0, 0.5)"),
+      inner = pane("rgba(0, 0, 0, 0.5)", outer.content),
+      bed = createBed(terminalElement(inner.content));
+
+    expect(bed.terminal.options.theme?.background).toBe(PRIMARY);
+  });
+
+  it("writes nothing while the window's stylesheets have not loaded", () => {
+    // Before `app.css` applies, no pane is painted and the variables are
+    // unset: Chromium resolves the background to transparent, and there is
+    // no foreground either.
+    setVariables(document.body, { "--background-primary": "rgba(0, 0, 0, 0)" });
+    document.body.style.removeProperty("--text-normal");
+    const bed = createBed(terminalElement(pane("").content));
+
+    expect(bed.terminal.options.theme).toEqual({});
+  });
+
+  it("writes a transparent background a theme sets, as before", () => {
+    // `transparent` as Chromium computes it; happy-dom keeps the keyword.
+    setVariables(document.body, { "--background-primary": "rgba(0, 0, 0, 0)" });
+    const bed = createBed(terminalElement(pane("").content));
+
+    expect(bed.terminal.options.theme?.background).toBe("rgba(0, 0, 0, 0)");
+    expect(bed.terminal.options.theme?.foreground).toBe(TEXT);
+  });
+
+  it("uses the variable when the caller names one", () => {
+    setVariables(document.body, { "--background-secondary": "rgb(1, 2, 3)" });
+    const bed = createBed(terminalElement(pane(PANE).content), {
+      bgVar: "--background-secondary",
+    });
+
+    expect(bed.terminal.options.theme?.background).toBe("rgb(1, 2, 3)");
+  });
+
+  it("follows the tab to another pane on layout-change", () => {
+    const from = pane(PANE),
+      to = pane(OTHER_PANE),
+      element = terminalElement(from.content),
+      bed = createBed(element),
+      before = bed.terminal.options.theme;
+
+    to.content.appendChild(element);
+
+    expect(bed.terminal.options.theme).toBe(before);
+
+    bed.fire("layout-change");
+    const after = bed.terminal.options.theme;
+
+    expect(after?.background).toBe(OTHER_PANE);
+    expect(after).not.toBe(before);
+
+    bed.fire("layout-change");
+
+    expect(bed.terminal.options.theme).toBe(after);
+  });
+
+  it("reads only the background on a layout change that keeps it", () => {
+    const bed = createBed(terminalElement(pane(PANE).content)),
+      before = bed.terminal.options.theme,
+      getComputedStyle = vi.spyOn(window, "getComputedStyle"),
+      // Foreground and accent are read on `body`; this background is not.
+      readBody = (): boolean =>
+        getComputedStyle.mock.calls.some(
+          ([target]) => target === document.body,
+        );
+
+    bed.fire("layout-change");
+
+    expect(readBody()).toBe(false);
+    expect(bed.terminal.options.theme).toBe(before);
+
+    bed.fire("css-change");
+
+    expect(readBody()).toBe(true);
+  });
+
+  it("tries again on the next layout change after a read before styles loaded", () => {
+    const element = terminalElement(pane(PANE).content),
+      bed = createBed(element),
+      to = pane("");
+    setVariables(document.body, { "--background-primary": "rgba(0, 0, 0, 0)" });
+    document.body.style.removeProperty("--text-normal");
+    to.content.appendChild(element);
+    bed.fire("layout-change");
+
+    expect(bed.terminal.options.theme?.background).toBe(PANE);
+
+    to.element.style.backgroundColor = OTHER_PANE;
+    bed.fire("layout-change");
+
+    expect(bed.terminal.options.theme?.background).toBe(OTHER_PANE);
+  });
+
+  it("derives the theme again on a layout change after refresh(true)", () => {
+    // Mutable: whether Follow theme is on, as the profile says.
+    let followed = true;
+    const bed = createBed(terminalElement(pane(PANE).content), {
+      enabled: () => followed,
+    });
+    followed = false;
+    bed.addon.refresh(true);
+    // While Follow theme is off, the view gives back the profile's theme.
+    Object.assign(bed.terminal.options, { theme: {} });
+    followed = true;
+
+    bed.fire("layout-change");
+    const after = bed.terminal.options.theme;
+
+    expect(after?.background).toBe(PANE);
+
+    bed.fire("layout-change");
+
+    expect(bed.terminal.options.theme).toBe(after);
+  });
+
+  it("still follows css-change", () => {
+    const where = pane(PANE),
+      bed = createBed(terminalElement(where.content));
+
+    where.element.style.backgroundColor = OTHER_PANE;
+    bed.fire("css-change");
+
+    expect(bed.terminal.options.theme?.background).toBe(OTHER_PANE);
+  });
+
+  it("picks the cursor against the pane, not the main area", () => {
+    setVariables(document.body, {
+      "--background-primary": "rgb(255, 255, 255)",
+      "--interactive-accent": "rgb(30, 30, 30)",
+      "--text-normal": "rgb(230, 230, 230)",
+    });
+    const inPane = createBed(terminalElement(pane("rgb(20, 20, 20)").content)),
+      inMain = createBed(terminalElement(document.body));
+
+    // The accent fails 3:1 on the dark pane; the text passes.
+    expect(inPane.terminal.options.theme?.cursor).toBe("rgb(230, 230, 230)");
+    expect(inPane.terminal.options.theme?.selectionBackground).not.toBe(
+      inMain.terminal.options.theme?.selectionBackground,
+    );
+  });
+
+  it("does nothing while Follow theme is off", () => {
+    const getComputedStyle = vi.spyOn(window, "getComputedStyle"),
+      bed = createBed(terminalElement(pane(PANE).content), {
+        enabled: () => false,
+      });
+
+    bed.fire("layout-change");
+
+    expect(bed.terminal.options.theme).toEqual({});
+    expect(getComputedStyle).not.toHaveBeenCalled();
+  });
+
+  it("stops listening on dispose", () => {
+    const where = pane(PANE),
+      bed = createBed(terminalElement(where.content)),
+      refs = new Map(
+        bed.on.mock.calls.map(([name], index) => [
+          name,
+          bed.on.mock.results[index]?.value,
+        ]),
+      );
+
+    bed.addon.dispose();
+
+    expect([...refs.keys()]).toEqual(
+      expect.arrayContaining(["css-change", "layout-change"]),
+    );
+    expect(bed.offref.mock.calls).toEqual(
+      expect.arrayContaining([
+        [refs.get("css-change")],
+        [refs.get("layout-change")],
+      ]),
+    );
+
+    const written = bed.terminal.options.theme;
+    where.element.style.backgroundColor = OTHER_PANE;
+    bed.fire("css-change");
+    bed.fire("layout-change");
+
+    expect(bed.terminal.options.theme).toBe(written);
+  });
+
+  it("stops listening for every activation on dispose", () => {
+    const bed = createBed(terminalElement(pane(PANE).content));
+    bed.addon.activate(bed.terminal);
+
+    bed.addon.dispose();
+
+    expect(bed.on.mock.calls.map(([name]) => name).sort()).toEqual([
+      "css-change",
+      "css-change",
+      "layout-change",
+      "layout-change",
+    ]);
+    expect(bed.offref).toHaveBeenCalledTimes(4);
+    for (const ref of bed.refs) {
+      expect(bed.offref.mock.calls.some(([removed]) => removed === ref)).toBe(
+        true,
+      );
+    }
+    expect(bed.unfollows).toHaveLength(2);
+    for (const unfollow of bed.unfollows) {
+      expect(unfollow).toHaveBeenCalledOnce();
+    }
+  });
+
+  it("reads styles through the element's own window", () => {
+    const popout = popoutDocument(pane(PANE).content);
+    setVariables(popout.body, {
+      "--background-primary": "rgb(5, 6, 7)",
+      "--interactive-accent": ACCENT,
+      "--text-normal": TEXT,
+    });
+    const element = terminalElement(pane(OTHER_PANE, popout.body).content),
+      mainWindow = vi.spyOn(window, "getComputedStyle"),
+      bed = createBed(element);
+
+    expect(bed.terminal.options.theme?.background).toBe(OTHER_PANE);
+    expect(mainWindow).not.toHaveBeenCalled();
+  });
+
+  it("reads the theme again when the terminal moves to another window", () => {
+    const element = terminalElement(pane(PANE).content),
+      bed = createBed(element),
+      popout = popoutDocument(pane("").content);
+    setVariables(popout.body, {
+      "--background-primary": "rgb(5, 6, 7)",
+      "--interactive-accent": ACCENT,
+      "--text-normal": TEXT,
+    });
+    pane(OTHER_PANE, popout.body).content.appendChild(element);
+
+    bed.migrate();
+
+    expect(bed.terminal.options.theme?.background).toBe(OTHER_PANE);
+  });
+
+  it("falls back when a pane colour cannot be read", () => {
+    const outer = pane(PANE),
+      unreadable = pane("", outer.content),
+      element = terminalElement(unreadable.content);
+    serializeBackground(unreadable.element, UNREADABLE);
+    const bed = createBed(element);
+
+    // Not skipped: the layer it cannot read may be opaque.
+    expect(bed.terminal.options.theme?.background).toBe(PRIMARY);
   });
 });
 
