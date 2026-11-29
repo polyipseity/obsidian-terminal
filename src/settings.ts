@@ -56,6 +56,8 @@ import { setSettingDesc } from "./utils.js";
 export class SettingTab extends AdvancedSettingTab<Settings> {
   #unregisterPythonDiagnosis?: () => void;
   #setPythonWidgetsVisible?: (visible: boolean) => void;
+  // Stops the redraw that `display()` has pending. Unset once it ran.
+  #cancelStyledRedraw?: () => void;
 
   public constructor(
     protected override readonly context: TerminalPlugin,
@@ -67,14 +69,37 @@ export class SettingTab extends AdvancedSettingTab<Settings> {
   public override display(): void {
     this.#setPythonWidgetsVisible?.(true);
     super.display();
+    this.#redrawWhenStyled();
+  }
+
+  /**
+   * Obsidian fits a dropdown to its text when its value is set, and once more
+   * when the dropdown first shows in a page. The rows here are built once and
+   * reused, so in a later Settings window only `display()` measures, and that
+   * can run before the window's `app.css` applies: the box stays too narrow.
+   * Obsidian runs `onNodeInserted` on an animation that `app.css` defines, so
+   * the styles have applied by then, and one more update measures again.
+   */
+  #redrawWhenStyled(): void {
+    this.#cancelStyledRedraw?.();
+    this.#cancelStyledRedraw = this.containerEl.onNodeInserted(() => {
+      // It ran once and unhooked itself. Cancelling it again would take a
+      // count from another `onNodeInserted` listener of this element.
+      this.#cancelStyledRedraw = void 0;
+      this.ui.update();
+    }, true);
   }
 
   public override hide(): void {
+    this.#cancelStyledRedraw?.();
+    this.#cancelStyledRedraw = void 0;
     this.#setPythonWidgetsVisible?.(false);
     super.hide();
   }
 
   protected override onUnload(): void {
+    this.#cancelStyledRedraw?.();
+    this.#cancelStyledRedraw = void 0;
     this.#unregisterPythonDiagnosis?.();
     this.#unregisterPythonDiagnosis = void 0;
     this.#setPythonWidgetsVisible = void 0;

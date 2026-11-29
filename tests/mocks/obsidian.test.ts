@@ -3,7 +3,7 @@
  */
 
 import * as v from "valibot";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   FileSystemAdapter,
   getApp,
@@ -12,6 +12,8 @@ import {
   normalizePath,
   parseYaml,
   Platform,
+  Plugin,
+  PluginSettingTab,
   reset,
   setRequestHandler,
   setRequestResponse,
@@ -712,6 +714,40 @@ describe("Obsidian Mock", () => {
 
       const data = await plugin.loadData();
       expect(data).toEqual({ key: "value" });
+    });
+  });
+
+  describe("PluginSettingTab", () => {
+    it("gives its container an onNodeInserted that never reports an insertion", () => {
+      class TestPlugin extends Plugin {
+        onload(): void {}
+      }
+      class TestTab extends PluginSettingTab {
+        display(): void {}
+        // A bare tab: nothing for Obsidian's settings search to list.
+        getSettingDefinitions(): readonly never[] {
+          return [];
+        }
+      }
+      const plugin = new TestPlugin(getApp(), {
+          id: "test",
+          name: "Test",
+          version: "1.0.0",
+          minAppVersion: "1.0.0",
+          description: "Test",
+          author: "Test",
+        }),
+        { containerEl } = new TestTab(getApp(), plugin),
+        listener = vi.fn();
+      document.body.append(containerEl);
+      try {
+        const cancel = containerEl.onNodeInserted(listener, true);
+        expect(cancel).toBeTypeOf("function");
+        cancel();
+        expect(listener).not.toHaveBeenCalled();
+      } finally {
+        containerEl.remove();
+      }
     });
   });
 

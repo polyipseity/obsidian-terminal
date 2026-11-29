@@ -2909,6 +2909,18 @@ describe("program status row", () => {
     return { context, dropdown, i18n, named, reset, row, rows, tab, write };
   }
 
+  /** `onNodeInserted` as Obsidian's: hands back the listener and its canceller. */
+  function captureStyled(tab: LoadedSettingTab) {
+    const cancel = vi.fn(),
+      styled: (() => unknown)[] = [],
+      onNodeInserted = vi.fn((listener: () => unknown, _once?: boolean) => {
+        styled.push(listener);
+        return cancel;
+      });
+    Object.assign(tab.containerEl, { onNodeInserted });
+    return { cancel, onNodeInserted, styled };
+  }
+
   it("is in the Interface section, right after Show terminal tab prefix", async () => {
     const { i18n, named, row, tab } = await drawSettingsTab();
     try {
@@ -3016,6 +3028,54 @@ describe("program status row", () => {
     } finally {
       tab.dispose();
     }
+  });
+
+  it("measures its dropdown again once the Settings window has its styles", async () => {
+    const { dropdown, tab } = await drawSettingsTab("animated"),
+      resizeToFit = vi.fn(),
+      setValue = dropdown.setValue.bind(dropdown);
+    // As Obsidian's: setting the value fits the box to the chosen text.
+    vi.spyOn(dropdown, "setValue").mockImplementation((value) => {
+      setValue(value);
+      resizeToFit();
+      return dropdown;
+    });
+    const { onNodeInserted, styled } = captureStyled(tab);
+    try {
+      tab.display();
+      expect(onNodeInserted).toHaveBeenCalledExactlyOnceWith(
+        expect.any(Function),
+        true,
+      );
+      expect(styled).toHaveLength(1);
+      resizeToFit.mockClear();
+      styled[0]?.();
+      expect(resizeToFit).toHaveBeenCalled();
+      expect(dropdown.getValue()).toBe("animated");
+    } finally {
+      tab.dispose();
+    }
+  });
+
+  it("stops waiting for the styles when the tab is hidden, and does not cancel twice", async () => {
+    const { tab } = await drawSettingsTab(),
+      { cancel, styled } = captureStyled(tab);
+    try {
+      tab.display();
+      tab.hide();
+      expect(cancel).toHaveBeenCalledOnce();
+      // A second `display()` replaces the wait that the first one left.
+      tab.display();
+      tab.display();
+      expect(cancel).toHaveBeenCalledTimes(2);
+      // A wait that ran has unhooked itself: hiding and unloading leave it.
+      expect(styled).toHaveLength(3);
+      styled[2]?.();
+      tab.hide();
+    } finally {
+      tab.dispose();
+    }
+    expect(cancel).toHaveBeenCalledTimes(2);
   });
 
   it("draws no icon, no tile, no preview strip, no icon set, size or motion picker and no experimental intro", async () => {

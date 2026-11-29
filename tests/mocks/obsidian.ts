@@ -1235,7 +1235,11 @@ export abstract class PluginSettingTab {
     this.app = app;
     this.plugin = plugin;
     // provide a real DOM element so tests can query/append children
-    this.containerEl = document.createElement("div");
+    // Obsidian adds `onNodeInserted` to every element; happy-dom has none. Inert:
+    // it never reports an insertion. A test that needs one assigns its own.
+    this.containerEl = Object.assign(document.createElement("div"), {
+      onNodeInserted: (): (() => void) => () => {},
+    });
   }
   abstract display(): void;
   hide(): void {}
