@@ -1550,10 +1550,9 @@ export class FollowThemeAddon implements ITerminalAddon {
    * Derive an xterm theme from the host: the background from `bgStr`, as
    * {@link #resolveBackground} gives it, and foreground and accent from CSS
    * variables on `body`. Returns `null` if nothing useful is computed: no
-   * background, or a transparent one while the foreground is unset too,
-   * which is a window whose stylesheets have not loaded yet. A transparent
-   * background a theme sets on purpose comes with a foreground and is
-   * written.
+   * background, or a transparent one because the background variable is
+   * unset on `body`, which is a window whose stylesheets have not loaded
+   * yet. A theme that sets the variable to a transparent colour is written.
    */
   #computeTheme(bgStr: string): {
     readonly background: string;
@@ -1582,12 +1581,15 @@ export class FollowThemeAddon implements ITerminalAddon {
     }
     if (
       bg.alpha <= FollowThemeAddon.#COLOR_ALPHA_MIN &&
-      (this.#toRGBA(fgVarStr)?.alpha ?? FollowThemeAddon.#COLOR_ALPHA_MIN) <=
-        FollowThemeAddon.#COLOR_ALPHA_MIN
+      view
+        .getComputedStyle(body)
+        .getPropertyValue(this.opts.bgVar ?? FollowThemeAddon.#DEFAULT_BG_VAR)
+        .trim() === ""
     ) {
-      // Transparent background and no foreground: the window's stylesheets
-      // have not loaded (a `layout-change` in a pop-out window just opened).
-      // Written, it would leave the terminal see-through.
+      // Transparent only because the background variable is unset: the
+      // window's stylesheets have not loaded (a `layout-change` in a pop-out
+      // window just opened), even if a theme's `<style>` already set the
+      // foreground. Written, it would leave the terminal see-through.
       return null;
     }
 
