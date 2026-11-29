@@ -445,6 +445,8 @@
     "profiles": "$t(generic.profile)",
     "profiles-description": "$t(generic.list-description)",
     "profiles-edit": "$t(generic.edit)",
+    "program-icon": "Program icon",
+    "program-icon-description": "Shows the logo of the program that runs in a $t(generic.terminal) on its $t(generic.tab), for the programs the plugin has a logo for. On macOS and Linux the program is detected in $t(generic.terminal)s opened after this is turned on. Everywhere, a program can name itself with OSC 7501 while Program status is shown.",
     "python-download": "Download $t(generic.Python, capitalize)",
     "python-executable": "$t(generic.Python, capitalize) $t(generic.executable)",
     "python-executable-description": "Used to run $t(generic.platforms.win32) terminals. Leave empty to detect $t(generic.Python) automatically; the $t(generic.Python) status below shows what runs. A $t(generic.profile) with its own $t(generic.Python) $t(generic.executable) overrides this.",

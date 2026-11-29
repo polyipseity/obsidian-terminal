@@ -161,6 +161,26 @@ const MARKS = ((): string => {
   ].join("");
 })();
 
+/**
+ * A number as every icon writes it: to a hundredth, without trailing zeros.
+ *
+ * @param value a length or a place in the 24-unit drawing
+ * @returns the text of the attribute's value
+ */
+export function tabIconNumber(value: number): string {
+  return num(value);
+}
+
+/**
+ * Every mark, as the tab icon draws them over its tile: a drawing of
+ * another tile carries the same marks, so the same rules show them.
+ *
+ * @returns the marks group, `<g class="tts-m" …>…</g>`
+ */
+export function tabIconMarks(): string {
+  return MARKS;
+}
+
 /** What a drawing with a rendered tile is made of. The marks are added to it. */
 export interface TabIconParts {
   /** `<g class="tts-t">…</g>`: the icon at rest. */

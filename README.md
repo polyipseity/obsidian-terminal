@@ -174,6 +174,18 @@ A finished program stays marked until you look at its terminal. A program that d
 
 The setting is stored with the other plugin settings, so it follows the vault to every device that syncs them. A device that runs 3.28.0 or earlier drops the `tabStatus` setting when it saves its settings, so `Program status` goes back to `Animated`, the default.
 
+### Program icon on tabs
+
+`Program icon`, after `Program status` in the `Interface` section, shows the logo of the program running in a terminal on its tab, such as Claude Code, Codex, lazygit, Neovim or Python, and the terminal icon again when it exits. It is on by default. Turning it off hides the logos at once; programs are found only in terminals opened while it is on.
+
+- On macOS and Linux the plugin finds the program in the foreground. Its logo shows about a third of a second after it starts, so short commands such as `ls` never change the icon.
+- On every platform a program can name itself with the `app` key of OSC 7501 while `Program status` is `Still` or `Animated`. This is the only way on Windows, inside tmux, over ssh and in containers, and for Gemini, Windsurf and Zencoder. The name goes when the program leaves the foreground or, where the plugin cannot see that, at the shell's next OSC 133 prompt mark.
+- Not found: programs started with `sudo` on macOS or with `exec`, a profile whose executable is the program itself, programs inside tmux, and programs after the first command of a pipeline. A script run as `node tool.js` shows the runtime's logo.
+
+A device that runs 3.29.2 or earlier turns `Program icon` back on when it saves the settings.
+
+The logos are trademarks of their owners, shown only to name their programs. Where each one came from and its licence are listed in [`src/terminal/tab-faces.ts`](src/terminal/tab-faces.ts).
+
 ### Experimental features
 
 Features that are not finished are listed under `Experimental`, the last section of the plugin settings. The section is shown only when the installed version has such features.

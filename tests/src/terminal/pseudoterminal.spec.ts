@@ -57,6 +57,10 @@ import {
   writeTerminalSliced,
 } from "../../../src/terminal/pseudoterminal.js";
 import * as environment from "../../../src/terminal/environment.js";
+import {
+  FOREGROUND_FD_ENVIRONMENT_VARIABLE,
+  type ForegroundProgram,
+} from "../../../src/terminal/foreground-program.js";
 import { conPtyFailureCondemnsRuntime } from "../../../src/terminal/profile-properties.js";
 import { microtasks, pseudoterminal } from "../../support/helpers.js";
 
@@ -4276,6 +4280,287 @@ describe("Unix pseudoterminal", () => {
       }
     },
   );
+
+  describe("foreground program", () => {
+    /** Text that only the argv of these tests holds: it must never be logged. */
+    const SECRET = "-pSECRET-6f1d",
+      PROGRAM_LINE = JSON.stringify({ argv: ["mysql", SECRET], v: 1 }),
+      CLEAR_LINE = JSON.stringify({ argv: [], v: 1 });
+
+    /** A stand-in proxy that writes `lines` to descriptor 4, 20 ms apart. */
+    function writerScript(lines: readonly string[]): string {
+      return [
+        'const fs = require("node:fs");',
+        "process.stdin.resume();",
+        `const lines = ${JSON.stringify(lines)};`,
+        "lines.forEach((line, index) => setTimeout(() => {",
+        "  try { fs.writeSync(4, line + '\\n'); } catch {}",
+        "}, 20 * index));",
+        "setInterval(() => {}, 1000);",
+      ].join("\n");
+    }
+
+    interface UnixFixture {
+      readonly pty: InstanceType<
+        typeof Pseudoterminal.PLATFORM_PSEUDOTERMINALS.darwin
+      >;
+      /** The options each spawn of the proxy was given. */
+      readonly spawned: readonly unknown[];
+      readonly stop: () => Promise<void>;
+    }
+
+    /** A Unix pseudoterminal whose proxy is a `node -e` stand-in. */
+    function unixFixture(
+      script: string,
+      args: Partial<ShellPseudoterminalArguments> = {},
+    ): UnixFixture {
+      const nativeSpawn = childProcess.spawn.bind(childProcess),
+        spawned: unknown[] = [];
+      let proxy: ChildProcess | undefined;
+      vi.spyOn(childProcess, "spawn").mockImplementation(
+        (executable, args0, options) => {
+          if (executable !== "test-python")
+            return nativeSpawn(executable, args0, options);
+          spawned.push(options);
+          proxy = nativeSpawn(process.execPath, ["-e", script], options);
+          return proxy;
+        },
+      );
+      const context = {
+          language: { value: { t: vi.fn(() => "terminal error") } },
+        } as unknown as TerminalPlugin,
+        pty = new Pseudoterminal.PLATFORM_PSEUDOTERMINALS.darwin(context, {
+          executable: "sh",
+          pythonExecutable: "test-python",
+          ...args,
+        });
+      return {
+        pty,
+        spawned,
+        stop: async (): Promise<void> => {
+          await pty.shell;
+          if (proxy?.exitCode === null && proxy.signalCode === null)
+            proxy.kill();
+          await pty.onExit;
+          await microtasks();
+        },
+      };
+    }
+
+    /** Spies on every console method, so a test can look for leaked argv. */
+    function consoleSpies(): readonly ReturnType<typeof vi.fn>[] {
+      return (["debug", "error", "info", "log", "warn"] as const).map(
+        (method) => vi.spyOn(self.console, method).mockImplementation(vi.fn()),
+      );
+    }
+
+    function expectNoSecretLogged(
+      spies: readonly ReturnType<typeof vi.fn>[],
+    ): void {
+      for (const spy of spies) {
+        for (const call of spy.mock.calls) {
+          expect(
+            call.map((argument: unknown) => String(argument)).join(" "),
+          ).not.toContain(SECRET);
+        }
+      }
+    }
+
+    it("spawns as before and never reports without being asked", async () => {
+      const spies = consoleSpies(),
+        listener = vi.fn(),
+        fixture = unixFixture(writerScript([PROGRAM_LINE]));
+      try {
+        const off = fixture.pty.onForegroundProgram(listener);
+        await fixture.pty.shell;
+        // Long enough for the stand-in to have tried its write.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(fixture.spawned).toHaveLength(1);
+        expect(fixture.spawned[0]).toMatchObject({
+          stdio: ["pipe", "pipe", "pipe", "pipe"],
+        });
+        expect(fixture.spawned[0]).not.toHaveProperty([
+          "env",
+          FOREGROUND_FD_ENVIRONMENT_VARIABLE,
+        ]);
+        off();
+      } finally {
+        await fixture.stop();
+      }
+      expect(listener).not.toHaveBeenCalled();
+      expectNoSecretLogged(spies);
+    });
+
+    it("asks the host on a fifth pipe and hears its reports in order", async () => {
+      const spies = consoleSpies(),
+        heard: ForegroundProgram[] = [],
+        fixture = unixFixture(writerScript([PROGRAM_LINE, CLEAR_LINE]), {
+          environment: [["PROFILE_VARIABLE", "kept"]],
+          reportForegroundProgram: true,
+        });
+      try {
+        fixture.pty.onForegroundProgram((program) => heard.push(program));
+        await vi.waitFor(() => {
+          expect(heard).toHaveLength(2);
+        });
+        expect(heard).toEqual([{ argv: ["mysql", SECRET] }, { argv: [] }]);
+        expect(fixture.spawned[0]).toMatchObject({
+          stdio: ["pipe", "pipe", "pipe", "pipe", "pipe"],
+        });
+        expect(fixture.spawned[0]).toHaveProperty(
+          ["env", FOREGROUND_FD_ENVIRONMENT_VARIABLE],
+          "4",
+        );
+        expect(fixture.spawned[0]).toHaveProperty(
+          ["env", "PROFILE_VARIABLE"],
+          "kept",
+        );
+      } finally {
+        await fixture.stop();
+      }
+      expectNoSecretLogged(spies);
+    });
+
+    it("tells a late listener the latest report at once, then stops on unsubscribe", async () => {
+      const spies = consoleSpies(),
+        early = vi.fn(),
+        fixture = unixFixture(writerScript([PROGRAM_LINE, "", CLEAR_LINE]), {
+          reportForegroundProgram: true,
+        });
+      try {
+        fixture.pty.onForegroundProgram(early);
+        await vi.waitFor(() => {
+          expect(early).toHaveBeenCalledTimes(1);
+        });
+        const late = vi.fn(),
+          off = fixture.pty.onForegroundProgram(late);
+        expect(late.mock.calls).toEqual([[{ argv: ["mysql", SECRET] }]]);
+        off();
+        await vi.waitFor(() => {
+          expect(early).toHaveBeenCalledTimes(2);
+        });
+        expect(late).toHaveBeenCalledTimes(1);
+      } finally {
+        await fixture.stop();
+      }
+      expectNoSecretLogged(spies);
+    });
+
+    it("keeps a throwing listener from the others and logs only its error", async () => {
+      const spies = consoleSpies(),
+        error = new Error("listener failed"),
+        after = vi.fn(),
+        fixture = unixFixture(writerScript([PROGRAM_LINE]), {
+          reportForegroundProgram: true,
+        });
+      try {
+        fixture.pty.onForegroundProgram(() => {
+          throw error;
+        });
+        fixture.pty.onForegroundProgram(after);
+        await vi.waitFor(() => {
+          expect(after).toHaveBeenCalledTimes(1);
+        });
+        expect(self.console.error).toHaveBeenCalledWith(error);
+      } finally {
+        await fixture.stop();
+      }
+      expectNoSecretLogged(spies);
+    });
+
+    it("lets go of its listeners at exit and survives a late stream error", async () => {
+      const spies = consoleSpies(),
+        listener = vi.fn(),
+        fixture = unixFixture(writerScript([PROGRAM_LINE]), {
+          reportForegroundProgram: true,
+        });
+      fixture.pty.onForegroundProgram(listener);
+      await vi.waitFor(() => {
+        expect(listener).toHaveBeenCalledTimes(1);
+      });
+      const shell = await fixture.pty.shell,
+        channel = shell.stdio[4];
+      expect(channel?.listenerCount("data")).toBe(1);
+      const before = new Error("before exit");
+      expect(() => channel?.emit("error", before)).not.toThrow();
+      expect(self.console.debug).toHaveBeenCalledWith(before);
+
+      await fixture.stop();
+
+      expect(channel?.listenerCount("data")).toBe(0);
+      const after = new Error("after exit");
+      expect(() => channel?.emit("error", after)).not.toThrow();
+      expect(self.console.debug).toHaveBeenCalledWith(after);
+      // The program is gone: a late listener hears nothing, ever.
+      const late = vi.fn(),
+        off = fixture.pty.onForegroundProgram(late);
+      off();
+      expect(late).not.toHaveBeenCalled();
+      expect(listener).toHaveBeenCalledTimes(1);
+      expectNoSecretLogged(spies);
+    });
+
+    it("drops lines that are not reports", async () => {
+      const spies = consoleSpies(),
+        heard: ForegroundProgram[] = [],
+        fixture = unixFixture(
+          writerScript([
+            `not json ${SECRET}`,
+            `{"v":2,"argv":["${SECRET}"]}`,
+            CLEAR_LINE,
+          ]),
+          { reportForegroundProgram: true },
+        );
+      try {
+        fixture.pty.onForegroundProgram((program) => heard.push(program));
+        await vi.waitFor(() => {
+          expect(heard).toHaveLength(1);
+        });
+        expect(heard).toEqual([{ argv: [] }]);
+      } finally {
+        await fixture.stop();
+      }
+      expectNoSecretLogged(spies);
+    });
+  });
+});
+
+describe("foreground program forwarding", () => {
+  it("forwards the subscription through reference wrappers, bound", () => {
+    const off = vi.fn(),
+      delegate = { ...pseudoterminal(), onForegroundProgram: vi.fn(() => off) },
+      pty = new RefPsuedoterminal(delegate),
+      listener = vi.fn();
+    expect(pty.onForegroundProgram?.(listener)).toBe(off);
+    expect(pty.dup().onForegroundProgram?.(listener)).toBe(off);
+    expect(delegate.onForegroundProgram.mock.calls).toEqual([
+      [listener],
+      [listener],
+    ]);
+    expect(delegate.onForegroundProgram.mock.contexts).toEqual([
+      delegate,
+      delegate,
+    ]);
+    expect(
+      new RefPsuedoterminal(pseudoterminal()).onForegroundProgram,
+    ).toBeUndefined();
+  });
+
+  it("is not offered by the Windows backends", () => {
+    // Windows has no detector: no backend defines the member, so a view
+    // that asks gets `undefined` and subscribes to nothing.
+    for (const Backend of [
+      Pseudoterminal.PLATFORM_PSEUDOTERMINALS.win32,
+      ConPtyPseudoterminal,
+      WindowsPseudoterminal,
+    ]) {
+      expect("onForegroundProgram" in Backend.prototype).toBe(false);
+    }
+    expect(
+      "onForegroundProgram" in
+        Pseudoterminal.PLATFORM_PSEUDOTERMINALS.darwin.prototype,
+    ).toBe(true);
+  });
 });
 
 describe("ConPTY resize repaint window wiring", () => {

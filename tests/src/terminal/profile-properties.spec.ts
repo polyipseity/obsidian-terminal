@@ -566,6 +566,22 @@ describe("openProfile with saved Windows backend choices", () => {
     },
   );
 
+  it.each([true, false])(
+    "asks the pseudoterminal for the foreground program exactly when Program icon is on at spawn: %s",
+    async (showProgramIcon) => {
+      const settings = settingsOf();
+      Object.assign(settings.value, { showProgramIcon });
+      const pty = await openProfile(context("", settings), integratedProfile());
+      try {
+        expect(spawn).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ reportForegroundProgram: showProgramIcon }),
+        );
+      } finally {
+        await pty?.kill();
+      }
+    },
+  );
+
   it("forwards the pool generation captured before a pending Python diagnosis", async () => {
     const pending = Promise.withResolvers<Win32PythonDiagnosis>(),
       generation = CONPTY_HOST_POOL.generation;

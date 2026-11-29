@@ -108,6 +108,15 @@
 }
 
 /*
+ * A program's logo stands on a tile with a white face (`tab-program-icons.ts`).
+ * A logo with a ground of its own fills the face: its corners follow the
+ * face's (the tile's radius less its border, in units).
+ */
+.tts .tts-face-icon {
+  clip-path: inset(0 round 3.05px);
+}
+
+/*
  * `bezel`: the face is dark, so the prompt has a colour of its own, and the
  * light on the face (section 9) takes it too: `--tts-prompt`, the theme's
  * green made more vivid. It keeps the green's lightness and hue and

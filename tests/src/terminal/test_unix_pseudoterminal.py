@@ -10,6 +10,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import itertools
+import json
 import os
 import select
 import shutil
@@ -28,6 +29,9 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 from typing_extensions import Self, override
+
+if sys.platform != "win32":
+    import fcntl
 
 """Public API of this test module (empty)."""
 __all__ = ()
@@ -51,6 +55,10 @@ _PENDING_BYTES = 4 * 1024 * 1024
 stops reading its stdin: the proxy's `_INPUT_BUFFER_LIMIT`. Stated here, so
 that the real-proxy tests describe the proxy from outside."""
 _HELD_BYTES = 64 * 1024
+
+"""Bytes the proxy reads from ``/proc/<pid>/cmdline`` at most: the proxy's
+`_LINUX_CMDLINE_BYTES`. Stated here, so that the rows say how long they are."""
+_CMDLINE_BYTES = 4096
 
 """Counts the markers this process has handed out."""
 _MARKER_COUNT = itertools.count()
@@ -164,6 +172,99 @@ os.write(1, b"READY\\n")
 while True:
     os.write(1, b".")
     time.sleep(0.01)
+"""
+
+"""Shell with job control, small enough to time: it says whether it got the
+proxy's report descriptor or variable, prints READY, then runs each input line
+as a job. A line is a program and its arguments, separated by tabs.
+
+A job gets its own process group and the terminal, as an interactive shell
+gives them. START is printed once the job has the terminal, DONE once the
+shell has it back: the output a real shell's echo and prompt would give. The
+line ``flood <bytes>`` prints that many bytes and then FLOODED, and ``exit``
+ends the shell."""
+_JOB_SHELL = """
+import os, signal, sys, termios
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+attributes = termios.tcgetattr(0)
+attributes[3] &= ~termios.ECHO
+termios.tcsetattr(0, termios.TCSANOW, attributes)
+try:
+    os.fstat(4)
+    descriptor = b"open"
+except OSError:
+    descriptor = b"closed"
+variable = b"set" if "OBSIDIAN_TERMINAL_FOREGROUND_FD" in os.environ else b"unset"
+os.write(1, b"FD4 " + descriptor + b" VARIABLE " + variable + b"\\n")
+os.write(1, b"READY\\n")
+pending = b""
+while True:
+    data = os.read(0, 4096)
+    if not data:
+        break
+    pending += data
+    while b"\\n" in pending:
+        line, pending = pending.split(b"\\n", 1)
+        argv = line.decode().split("\\t")
+        if argv == ["exit"]:
+            sys.exit(0)
+        if argv[0] == "flood":
+            left = int(argv[1])
+            while left:
+                left -= os.write(1, b"o" * min(left, 4096))
+            os.write(1, b"FLOODED\\n")
+            continue
+        pid = os.fork()
+        # Both sides set the group, as shells do, and whichever comes second
+        # may fail: on macOS the job's own call can then raise EPERM.
+        if pid == 0:
+            try:
+                os.setpgid(0, 0)
+            except OSError:
+                pass
+            os.execvp(argv[0], argv)
+        try:
+            os.setpgid(pid, pid)
+        except OSError:
+            pass
+        os.tcsetpgrp(0, pid)
+        os.write(1, b"START\\n")
+        os.waitpid(pid, 0)
+        os.tcsetpgrp(0, os.getpgrp())
+        os.write(1, b"DONE\\n")
+"""
+
+"""The same shell, run as a job of `_JOB_SHELL`, as ``bash`` in zsh, and
+silent: it writes nothing, so that no output of its own tells the proxy of
+the job it starts."""
+_QUIET_JOB_SHELL = """
+import os, signal, sys
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+pending = b""
+while True:
+    data = os.read(0, 4096)
+    if not data:
+        break
+    pending += data
+    while b"\\n" in pending:
+        line, pending = pending.split(b"\\n", 1)
+        argv = line.decode().split("\\t")
+        if argv == ["exit"]:
+            sys.exit(0)
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.setpgid(0, 0)
+            except OSError:
+                pass
+            os.execvp(argv[0], argv)
+        try:
+            os.setpgid(pid, pid)
+        except OSError:
+            pass
+        os.tcsetpgrp(0, pid)
+        os.waitpid(pid, 0)
+        os.tcsetpgrp(0, os.getpgrp())
 """
 
 
@@ -820,6 +921,39 @@ def test_stdin_waits_while_the_input_buffer_is_full(
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
 @pytest.mark.usefixtures("_deadline")
+def test_stdin_says_once_that_input_went_to_the_pty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tell the loop of input it passed on, once, and not of input it left."""
+    module = _load_unix_pseudoterminal_module()
+    stdin_read, stdin_write = os.pipe()
+    monkeypatch.setattr(module, "_STDIN", stdin_read)
+    try:
+        with (
+            _socket_pty() as (fd, peer),
+            DefaultSelector() as selector,
+            module._PipePty(selector, fd) as pipe_pty,
+            module._PipeStdin(selector, pipe_pty) as pipe_stdin,
+        ):
+            assert not pipe_stdin.take_input()
+            os.write(stdin_write, b"ls\r")
+            pipe_stdin._on_event(EVENT_READ)
+            assert peer.recv(4096) == b"ls\r"
+            assert pipe_stdin.take_input()
+            assert not pipe_stdin.take_input()
+
+            # A full buffer: the read event takes nothing, and says nothing.
+            pipe_pty.feed(b"a" * (module._INPUT_BUFFER_LIMIT + 256 * 1024))
+            os.write(stdin_write, b"x")
+            pipe_stdin._on_event(EVENT_READ)
+            assert not pipe_stdin.take_input()
+    finally:
+        os.close(stdin_read)
+        os.close(stdin_write)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+@pytest.mark.usefixtures("_deadline")
 def test_pty_read_that_would_block_is_not_eof(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1035,6 +1169,1373 @@ def test_main_applies_a_resize_frame_while_the_input_buffer_is_full(
     assert module._STDIN not in selector.watched[1]
     # 80 columns by 24 rows; the kernel's structure has the rows first.
     assert resizes == [(99, module.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))]
+
+
+"""Process group of the shell in the foreground unit tests."""
+_SHELL_PID = 1234
+
+"""Descriptor of the stand-in PTY in the foreground unit tests."""
+_PTY_FD = 99
+
+"""Descriptor of the stand-in report channel in the foreground unit tests."""
+_CHANNEL_FD = 77
+
+"""Variable that asks the proxy for foreground reports, as the plugin sets it."""
+_FOREGROUND_VARIABLE = "OBSIDIAN_TERMINAL_FOREGROUND_FD"
+
+
+class _Clock:
+    """A clock that a test moves by hand."""
+
+    def __init__(self) -> None:
+        """Start at an arbitrary time, as `monotonic` does."""
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        """Return the current time."""
+        return self.now
+
+
+class _Terminal:
+    """Stands in for the PTY's foreground group, the argv reader and the wire.
+
+    `group` is what `tcgetpgrp` returns, or an exception it raises. `argv`
+    maps a group to what reading it gives. Every byte the channel writes is
+    kept in `wire`. A group in `gone` has no process left; every other one
+    has.
+    """
+
+    def __init__(
+        self,
+        module: ModuleType,
+        monkeypatch: pytest.MonkeyPatch,
+        clock: _Clock,
+    ) -> None:
+        """Build a real channel and reporter on the stand-ins."""
+        self.clock = clock
+        self.group: int | BaseException = _SHELL_PID
+        self.argv: dict[int, list[bytes] | None] = {}
+        self.reads: list[tuple[float, int]] = []
+        self.wire = bytearray()
+        self.gone: set[int] = set()
+        self.signalled: list[int] = []
+        monkeypatch.setattr(module, "tcgetpgrp", self._tcgetpgrp, raising=False)
+        monkeypatch.setattr(module, "write", self._write)
+        monkeypatch.setattr(module, "killpg", self._killpg, raising=False)
+        self.channel = module._ForegroundChannel(_CHANNEL_FD)
+        self.reporter = module._ForegroundReporter(
+            self.channel, _PTY_FD, _SHELL_PID, self._read_argv, clock
+        )
+
+    def _tcgetpgrp(self, fd: int) -> int:
+        """Return or raise what `group` says."""
+        assert fd == _PTY_FD
+        if isinstance(self.group, BaseException):
+            raise self.group
+        return self.group
+
+    def _write(self, fd: int, data: bytes) -> int:
+        """Take every byte offered to the channel."""
+        assert fd == _CHANNEL_FD
+        self.wire += data
+        return len(data)
+
+    def _killpg(self, pgid: int, sig: int) -> None:
+        """Answer whether the group is there; no signal is ever sent."""
+        assert sig == 0
+        self.signalled.append(pgid)
+        if pgid in self.gone:
+            raise ProcessLookupError(errno.ESRCH, "no such process")
+
+    def _read_argv(self, pid: int) -> list[bytes] | None:
+        """Record the read and return what `argv` says."""
+        self.reads.append((self.clock.now, pid))
+        return self.argv.get(pid)
+
+    def run(self, seconds: float, *, step: float = 0.01, events: bool = False) -> None:
+        """Poll once every `step` for `seconds`, as loop turns would."""
+        end = self.clock.now + seconds - 1e-9
+        while self.clock.now < end:
+            self.clock.now += step
+            self.reporter.poll(events)
+
+    def lines(self) -> list[object]:
+        """Return the reports written so far, decoded."""
+        return [json.loads(line) for line in bytes(self.wire).splitlines()]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_foreground_line_cuts_items_and_escapes_them() -> None:
+    """Send argv[0] and four more items, each cut to 128 characters."""
+    module = _load_unix_pseudoterminal_module()
+    argv = [b"node", "é".encode() * 200, b"\xff\xfe", b'a"b\\c', b"\x01", b"six"]
+
+    line = module._foreground_line(argv)
+
+    assert line.endswith(b"\n")
+    assert line.count(b"\n") == 1
+    line.decode("ascii")
+    report = json.loads(line)
+    assert report == {
+        "v": 1,
+        "argv": ["node", "é" * 128, "��", 'a"b\\c', "\x01"],
+    }
+    assert module._foreground_line([]) == module._FOREGROUND_CLEAR_LINE
+    assert module._FOREGROUND_CLEAR_LINE == b'{"v":1,"argv":[]}\n'
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_foreground_line_carries_the_group_number() -> None:
+    """Put the group's number last, also on a line with no argv."""
+    module = _load_unix_pseudoterminal_module()
+
+    assert module._foreground_line([b"vim"], 3) == b'{"v":1,"argv":["vim"],"g":3}\n'
+    assert module._foreground_line([], 7) == b'{"v":1,"argv":[],"g":7}\n'
+    assert module._foreground_line([b"vim"]) == b'{"v":1,"argv":["vim"]}\n'
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_foreground_line_keeps_both_ends_of_a_long_item() -> None:
+    """Keep the basename of a long path, and mask a long option and a long
+    assignment whole."""
+    module = _load_unix_pseudoterminal_module()
+    # Xcode's python3 on macOS: 135 characters, and the name is at the end.
+    python = (
+        "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/"
+        "Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python"
+    )
+    option = "--require=/" + "x" * 200
+    # A name longer than the start an item keeps: its "=" would be cut away.
+    assignment = "A" * 40 + "=" + "y" * 200
+    argv = [item.encode() for item in (python, option, assignment)]
+
+    report = json.loads(module._foreground_line(argv))
+
+    assert len(python) == 135
+    assert report["argv"] == [python[:32] + python[-96:], "-=", "_="]
+    assert report["argv"][0].endswith("/Contents/MacOS/Python")
+    assert module._cut_argv_item("a" * 128) == "a" * 128
+    assert module._cut_argv_item("--x" + "y" * 200).startswith("--x")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_foreground_line_keeps_the_raw_words() -> None:
+    """Leave paths, case and versions as the process gave them."""
+    module = _load_unix_pseudoterminal_module()
+    argv = [b"/opt/homebrew/bin/Node", b"@scope/Pkg@1.2"]
+
+    assert module._foreground_line(argv) == (
+        b'{"v":1,"argv":["/opt/homebrew/bin/Node","@scope/Pkg@1.2"]}\n'
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        # Perl's rewritten title: padding, then the environment.
+        ([b"python3", b" " * 62, b"ANTHROPIC_API_KEY=sk-secret"], [b"python3"]),
+        # Perl's empty title: argv[0] is the padding.
+        ([b" " * 22, b"SECRET_ONE=s", b"PATH=/bin"], []),
+        # Node's long title: no padding, the environment right after it.
+        (
+            [b"y" * 61, b"SECRET_ONE=s", b"PATH=/usr/bin", b"ODD-NAME.x=odd", b""],
+            [b"y" * 61, b"_=", b"_=", b"=", b""],
+        ),
+        # Node's empty title: argv[0] is an environment string.
+        ([b"SECRET_ONE=s", b"PATH=/bin", b"ODD-NAME.x=odd"], []),
+        # bash's ``exec -a ''``.
+        ([b"3", b"ODD-NAME.x=odd"], [b"3", b"="]),
+        # Masked in place: the words after it keep their positions.
+        ([b"env", b"API_KEY=secret", b"claude"], [b"env", b"_=", b"claude"]),
+        (
+            [b"uvx", b"--from", b"openhands==1.2", b"openhands"],
+            [b"uvx", b"--from", b"_=", b"openhands"],
+        ),
+        (
+            [b"python3", b"-X", b"frozen_modules=off", b"-m", b"aider"],
+            [b"python3", b"-X", b"_=", b"-m", b"aider"],
+        ),
+        # An option with a "=" keeps only its "-"; nothing after a "=" is sent,
+        # whatever comes before it.
+        (
+            [b"node", b"--max-old-space-size=4096", b"/x/bin/claude"],
+            [b"node", b"-=", b"/x/bin/claude"],
+        ),
+        ([b"node", b"--inspect=0"], [b"node", b"-="]),
+        ([b"node", b"-X=SECRET"], [b"node", b"-="]),
+        ([b"node", b"a/b=SECRET"], [b"node", b"="]),
+        # Old npm exports its config with "/" in the name.
+        ([b"npm_config_//registry.npmjs.org/:_authToken=SECRET"], []),
+        (
+            [b"env", b"npm_config_//registry.npmjs.org/:_authToken=SECRET", b"claude"],
+            [b"env", b"=", b"claude"],
+        ),
+        # A title that fills the argv area runs into the first environment
+        # string, as one item.
+        ([b"/opt/app: worker API_KEY=sk-SECRET"], []),
+        ([b"-worker API_KEY=sk-SECRET"], []),
+        # A lowercase name is an identifier; the others are not.
+        (
+            [b"env", b"a=b", b"1A=x", b"=x", "é=x".encode()],
+            [b"env", b"_=", b"=", b"=", b"="],
+        ),
+        # Empty items stay: node's short title, and npm.
+        ([b"renamed-agent", b"", b""], [b"renamed-agent", b"", b""]),
+        ([b"npm exec", b"", b"", b"", b""], [b"npm exec", b"", b"", b"", b""]),
+        # Deliberate logo costs, none a likely command: an assignment as
+        # argv[0] (Neovim before, none now); a non-identifier assignment of a
+        # program's path after a wrapper (Neovim before, none now); a blank
+        # value of a wrapper's option (psql before, none now); a path with a
+        # "=" in a directory, as argv[0] (Claude before, none now) or after a
+        # runtime (Claude before, Node.js now); and a module named like an
+        # assignment (Neovim before, Python now).
+        ([b"FOO=/usr/bin/nvim"], []),
+        ([b"env", b"a.b=/usr/bin/nvim", b"vim"], [b"env", b"=", b"vim"]),
+        ([b"sudo", b"-u", b"  ", b"psql"], [b"sudo", b"-u"]),
+        ([b"/x/a=b/claude", b"x"], []),
+        ([b"node", b"/x/a=b/node_modules/.bin/claude"], [b"node", b"="]),
+        ([b"python3", b"-m", b"FOO=/usr/bin/nvim"], [b"python3", b"-m", b"_="]),
+        # Any ASCII whitespace ends the argv.
+        ([b"env", b"\t \n", b"nvim"], [b"env"]),
+        ([b"-zsh"], [b"-zsh"]),
+        # Only the first five items are looked at.
+        ([b"a", b"b", b"c", b"d", b"e", b"F=1"], [b"a", b"b", b"c", b"d", b"e"]),
+        ([], []),
+    ],
+)
+def test_report_argv_masks_what_may_be_environment(
+    argv: list[bytes], expected: list[bytes]
+) -> None:
+    """Mask or leave out every item that may be an environment string."""
+    module = _load_unix_pseudoterminal_module()
+
+    assert module._report_argv(argv) == expected
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_foreground_line_sends_no_environment_of_a_rewritten_title() -> None:
+    """Send none of the environment that a rewritten title leaves in macOS's argv."""
+    module = _load_unix_pseudoterminal_module()
+    secret = b"sk-ant-SECRET"
+    # Perl's ``$0=q(python3)``: padding, then the environment.
+    perl = _procargs2(
+        3,
+        b"/usr/bin/perl",
+        b"python3",
+        b" " * 62,
+        b"ANTHROPIC_API_KEY=" + secret,
+        b"PATH=/bin",
+    )
+    # Node's long ``process.title``: the environment right after it.
+    long_title = _procargs2(
+        5,
+        b"/x/node",
+        b"y" * 61,
+        b"ANTHROPIC_API_KEY=" + secret,
+        b"PATH=/bin",
+        b"ODD-NAME.x=" + secret,
+        b"HOME=/h",
+    )
+    # Node's ``process.title=''``: the parser steps over the empty argv[0].
+    empty_title = (
+        struct.pack("@i", 3)
+        + b"/x/node"
+        + bytes(40)
+        + b"ANTHROPIC_API_KEY="
+        + secret
+        + b"\0PATH=/bin\0HOME=/h\0"
+    )
+
+    lines = [
+        module._foreground_line(module._parse_procargs2(data), 1)
+        for data in (perl, long_title, empty_title)
+    ]
+
+    assert lines[0] == b'{"v":1,"argv":["python3"],"g":1}\n'
+    assert json.loads(lines[1]) == {
+        "v": 1,
+        "argv": ["y" * 61, "_=", "_=", "=", "_="],
+        "g": 1,
+    }
+    assert lines[2] == b'{"v":1,"argv":[],"g":1}\n'
+    for line in lines:
+        assert secret not in line
+        assert b"ANTHROPIC" not in line
+        assert b"PATH" not in line
+        assert b"ODD-NAME" not in line
+        assigned = [item for item in json.loads(line)["argv"] if "=" in item]
+        assert all(item in ("_=", "=") for item in assigned)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        # Perl's rewritten title: padding, then the environment.
+        (
+            b"python3\0" + b" " * 20 + b"\0SECRET=s3cr3t\0",
+            b'{"v":1,"argv":["python3"],"g":2}\n',
+        ),
+        (
+            b"title\0SECRET=s3cr3t\0ODD-NAME.x=s3cr3t\0",
+            b'{"v":1,"argv":["title","_=","="],"g":2}\n',
+        ),
+        (b"SECRET=s3cr3t\0PATH=/bin\0", b'{"v":1,"argv":[],"g":2}\n'),
+        (
+            b"env\0API_KEY=s3cr3t\0claude\0",
+            b'{"v":1,"argv":["env","_=","claude"],"g":2}\n',
+        ),
+        (b"npm exec\0", b'{"v":1,"argv":["npm exec"],"g":2}\n'),
+        (b"node server", b'{"v":1,"argv":["node server"],"g":2}\n'),
+        # A title written over the argv area's last NUL: the kernel gives the
+        # title and the first environment string as one item.
+        (b"myd: serving requests API_KEY=s3cr3t\0", b'{"v":1,"argv":[],"g":2}\n'),
+    ],
+)
+def test_foreground_line_sends_no_environment_from_proc_cmdline(
+    data: bytes, expected: bytes
+) -> None:
+    """Send none of the environment that a rewritten title leaves in Linux's argv."""
+    module = _load_unix_pseudoterminal_module()
+
+    line = module._foreground_line(module._split_cmdline(data), 2)
+
+    assert line == expected
+    assert b"s3cr3t" not in line
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_foreground_line_sends_no_environment_name_cut_by_the_cmdline_read() -> None:
+    """Send no part of an environment name that the read of a long title cut."""
+    module = _load_unix_pseudoterminal_module()
+    # A title over the whole argv area: the kernel goes on into the
+    # environment, and the read ends inside the first name.
+    data = (b"t" * 4091 + b"API_KEY=sk-SECRET\0")[:_CMDLINE_BYTES]
+    assert len(data) == module._LINUX_CMDLINE_BYTES
+
+    argv = module._split_cmdline(data)
+    # The reporter sends no argv for a first read that gives None.
+    line = module._foreground_line(() if argv is None else argv, 2)
+
+    assert argv is None
+    assert line == b'{"v":1,"argv":[],"g":2}\n'
+    assert b"API_K" not in line
+    assert b"SECRET" not in line
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_foreground_line_sends_nothing_after_an_equals_sign() -> None:
+    """Send no text after any "=" of every argv of up to four items of a vocabulary."""
+    module = _load_unix_pseudoterminal_module()
+    vocabulary = (
+        b"node",
+        b"/x/bin/claude",
+        b"--inspect",
+        b"my title",
+        b"FOO=SECRETa",
+        b"a.b=SECRETb",
+        b"a/b=SECRETc",
+        b"-X=SECRETd",
+        b"/x/a=SECRETe/claude",
+        b"npm_config_//r/:_authToken=SECRETf",
+        b"/opt/app: worker API_KEY=SECRETg",
+        b"x==SECRETh",
+        b"=SECRETi",
+        b" ",
+        b"",
+    )
+    # The text after each "=" of each item.
+    tails = {
+        item: [
+            item[at + 1 :].decode()
+            for at in range(len(item))
+            if item[at : at + 1] == b"=" and item[at + 1 :]
+        ]
+        for item in vocabulary
+    }
+    count = 0
+
+    for length in range(5):
+        for argv in itertools.product(vocabulary, repeat=length):
+            line = module._foreground_line(argv, 1)
+            text = line.decode("ascii")
+            sent = json.loads(line)["argv"]
+            assert all("=" not in item[:-1] for item in sent), argv
+            assert not any(tail in text for item in argv for tail in tails[item]), argv
+            count += 1
+
+    assert count == sum(len(vocabulary) ** length for length in range(5))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_reporter_reports_no_argv_for_a_group_whose_name_is_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Report a group whose argv[0] is an environment string by its number alone."""
+    module = _load_unix_pseudoterminal_module()
+    terminal = _Terminal(module, monkeypatch, _Clock())
+    terminal.argv[555] = [b"SECRET=s", b"PATH=/bin"]
+
+    terminal.group = 555
+    terminal.run(3.0)
+
+    assert terminal.lines() == [{"v": 1, "argv": [], "g": 1}]
+    assert len(terminal.reads) >= 3
+    assert b"SECRET" not in terminal.wire
+
+
+def _procargs2(argc: int, path: bytes, *strings: bytes, padding: int = 3) -> bytes:
+    """Build a ``KERN_PROCARGS2`` buffer as the macOS kernel lays it out."""
+    return b"".join(
+        (
+            struct.pack("@i", argc),
+            path,
+            b"\0" * (1 + padding),
+            *(string + b"\0" for string in strings),
+        )
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (_procargs2(2, b"/bin/sleep", b"sleep", b"3", b"PATH=/bin"), [b"sleep", b"3"]),
+        (
+            _procargs2(7, b"/x/node", *(b"%d" % n for n in range(7)), b"HOME=/h"),
+            [b"0", b"1", b"2", b"3", b"4"],
+        ),
+        # An empty argument after argv[0] survives.
+        (_procargs2(3, b"/bin/echo", b"echo", b"", b"x"), [b"echo", b"", b"x"]),
+        (_procargs2(1, b"/bin/zsh", b"-zsh", padding=0), [b"-zsh"]),
+        # A buffer too small for the process: argc, then zeros.
+        (struct.pack("@i", 2) + bytes(12), None),
+        (_procargs2(0, b"/bin/sleep", b"PATH=/bin"), None),
+        (_procargs2(1, b"", b"sleep"), None),
+        (b"\x01\x00", None),
+        (b"", None),
+        # A last argument without its NUL ends the argv.
+        (struct.pack("@i", 2) + b"/bin/a\0\0a\0trunc", [b"a"]),
+    ],
+)
+def test_parse_procargs2_reads_only_the_argv(
+    data: bytes, expected: list[bytes] | None
+) -> None:
+    """Take up to five argv items and never the environment after them."""
+    module = _load_unix_pseudoterminal_module()
+
+    assert module._parse_procargs2(data) == expected
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (b"sleep\x003\x00", [b"sleep", b"3"]),
+        (b"a\0b\0c\0d\0e\0f\0", [b"a", b"b", b"c", b"d", b"e"]),
+        # A process that rewrote its title without NULs.
+        (b"node server", [b"node server"]),
+        (b"", None),
+        (b"\0", None),
+    ],
+)
+def test_split_cmdline_reads_the_proc_layout(
+    data: bytes, expected: list[bytes] | None
+) -> None:
+    """Split ``/proc/<pid>/cmdline`` on NUL; a zombie's empty file is unreadable."""
+    module = _load_unix_pseudoterminal_module()
+
+    assert module._split_cmdline(data) == expected
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+@pytest.mark.parametrize(
+    ("length", "data", "expected"),
+    [
+        # A title over the argv area, cut inside an environment name.
+        (_CMDLINE_BYTES, b"t" * 4091 + b"API_K", None),
+        (
+            _CMDLINE_BYTES,
+            b"node\0" + b"x" * 4085 + b"\0API_K",
+            [b"node", b"x" * 4085],
+        ),
+        # A full read that ends in NUL keeps every item.
+        (
+            _CMDLINE_BYTES,
+            b"node\0" + b"x" * 4090 + b"\0",
+            [b"node", b"x" * 4090],
+        ),
+        # A shorter read was not cut: its last item stays.
+        (_CMDLINE_BYTES - 1, b"node\0" + b"x" * 4090, [b"node", b"x" * 4090]),
+    ],
+    ids=[
+        "title-cut-in-a-name",
+        "item-cut-in-a-name",
+        "full-read-ending-in-nul",
+        "short-read-without-nul",
+    ],
+)
+def test_split_cmdline_drops_an_item_cut_by_the_read(
+    length: int, data: bytes, expected: list[bytes] | None
+) -> None:
+    """Drop the last item of a full read without NUL; keep it in a shorter one."""
+    module = _load_unix_pseudoterminal_module()
+    assert module._LINUX_CMDLINE_BYTES == _CMDLINE_BYTES
+    assert len(data) == length
+
+    assert module._split_cmdline(data) == expected
+
+
+@pytest.mark.skipif(
+    sys.platform not in ("darwin", "linux"), reason="readers exist on macOS and Linux"
+)
+def test_argv_reader_reads_a_live_process_and_not_a_gone_one() -> None:
+    """Read this platform's argv of a child, and nothing once it is collected."""
+    module = _load_unix_pseudoterminal_module()
+    read_argv = module._argv_reader()
+    marker = _marker(30)
+    child = subprocess.Popen(["sleep", marker])
+    try:
+        deadline = time.monotonic() + 5.0
+        argv = read_argv(child.pid)
+        while argv != [b"sleep", marker.encode()] and time.monotonic() < deadline:
+            # Between fork and exec the child still runs Python.
+            time.sleep(0.01)
+            argv = read_argv(child.pid)
+        assert argv == [b"sleep", marker.encode()]
+    finally:
+        child.kill()
+        child.wait()
+    assert read_argv(child.pid) is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+@pytest.mark.parametrize("platform", ["darwin", "freebsd14", "sunos5"])
+def test_argv_reader_falls_back_to_reading_nothing(
+    monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
+    """Report only the shell where no reader exists or it cannot be set up."""
+    module = _load_unix_pseudoterminal_module()
+
+    def broken(_name: str) -> ModuleType:
+        """Fail as a Python without ``ctypes`` would."""
+        raise ImportError("ctypes")
+
+    monkeypatch.setattr(module, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(module, "import_module", broken, raising=False)
+
+    reader = module._argv_reader()
+
+    assert reader is module._read_no_argv
+    assert reader(os.getpid()) is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_channel_writes_a_line_once() -> None:
+    """Send an offered line, and nothing for the same line offered again."""
+    module = _load_unix_pseudoterminal_module()
+    ours, peer = socket.socketpair()
+    try:
+        ours.setblocking(False)
+        peer.setblocking(False)
+        channel = module._ForegroundChannel(ours.fileno())
+        line = b'{"v":1,"argv":["vim"]}\n'
+
+        # The plugin starts out assuming the shell: nothing to say.
+        channel.offer(module._FOREGROUND_CLEAR_LINE)
+        channel.flush()
+        with pytest.raises(BlockingIOError):
+            peer.recv(4096)
+        channel.offer(line)
+        channel.flush()
+        channel.offer(line)
+        channel.flush()
+
+        assert peer.recv(4096) == line
+        with pytest.raises(BlockingIOError):
+            peer.recv(4096)
+    finally:
+        ours.close()
+        peer.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+@pytest.mark.usefixtures("_deadline")
+def test_channel_keeps_a_line_the_reader_has_no_room_for() -> None:
+    """Return at once from a full channel and send the line on a later flush."""
+    module = _load_unix_pseudoterminal_module()
+    ours, peer = socket.socketpair()
+    try:
+        ours.setblocking(False)
+        peer.setblocking(False)
+        filler = 0
+        with suppress(BlockingIOError):
+            while True:
+                filler += ours.send(b"f" * 4096)
+        channel = module._ForegroundChannel(ours.fileno())
+        line = b'{"v":1,"argv":["htop"]}\n'
+
+        channel.offer(line)
+        channel.flush()
+
+        received = bytearray()
+        while len(received) < filler + len(line):
+            with suppress(BlockingIOError):
+                received += peer.recv(65536)
+            channel.flush()
+        assert bytes(received[filler:]) == line
+        assert not channel.closed
+    finally:
+        ours.close()
+        peer.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_channel_finishes_a_partial_line_before_the_next(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Write the rest of a line in flight first; a newer offer replaces a queued one."""
+    module = _load_unix_pseudoterminal_module()
+    wire = bytearray()
+    room = [5]
+
+    def fake_write(fd: int, data: bytes) -> int:
+        """Take at most `room[0]` bytes, then report that more would block."""
+        assert fd == _CHANNEL_FD
+        if not room[0]:
+            raise BlockingIOError
+        taken = data[: room[0]]
+        room[0] -= len(taken)
+        wire.extend(taken)
+        return len(taken)
+
+    monkeypatch.setattr(module, "write", fake_write)
+    channel = module._ForegroundChannel(_CHANNEL_FD)
+    first, second, third = (
+        b'{"v":1,"argv":["%s"]}\n' % name for name in (b"a", b"b", b"c")
+    )
+
+    channel.offer(first)
+    channel.flush()
+    channel.offer(second)
+    channel.offer(third)
+    assert bytes(wire) == first[:5]
+    room[0] = 1 << 20
+    channel.flush()
+
+    assert bytes(wire) == first + third
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_channel_closes_silently_when_the_reader_is_gone(
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Stop writing to a channel whose reader closed, without raising or printing."""
+    module = _load_unix_pseudoterminal_module()
+    ours, peer = socket.socketpair()
+    try:
+        ours.setblocking(False)
+        peer.close()
+        channel = module._ForegroundChannel(ours.fileno())
+
+        channel.offer(b'{"v":1,"argv":["top"]}\n')
+        channel.flush()
+        assert channel.closed
+        channel.offer(b'{"v":1,"argv":["less"]}\n')
+        channel.flush()
+
+        assert channel.closed
+        assert capfd.readouterr() == ("", "")
+    finally:
+        ours.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_reporter_says_nothing_while_the_shell_is_in_front(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Offer nothing at start with the shell's group in front, and read nothing."""
+    module = _load_unix_pseudoterminal_module()
+    terminal = _Terminal(module, monkeypatch, _Clock())
+
+    terminal.run(3.0, events=True)
+
+    assert terminal.wire == b""
+    assert terminal.reads == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_reporter_ignores_a_group_shorter_than_the_settle_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Never read or report a job that ends before it settles (``ls``)."""
+    module = _load_unix_pseudoterminal_module()
+    terminal = _Terminal(module, monkeypatch, _Clock())
+    terminal.argv[555] = [b"ls"]
+
+    terminal.group = 555
+    terminal.run(0.04)
+    terminal.group = _SHELL_PID
+    terminal.run(1.0)
+
+    assert terminal.wire == b""
+    assert terminal.reads == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_reporter_reports_a_settled_group_once_and_reads_it_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Report a group after the settle time; same argv on later reads sends nothing."""
+    module = _load_unix_pseudoterminal_module()
+    clock = _Clock()
+    terminal = _Terminal(module, monkeypatch, clock)
+    terminal.argv[555] = [b"claude"]
+    start = clock.now
+
+    terminal.group = 555
+    terminal.run(0.04)
+    assert terminal.wire == b""
+    terminal.run(0.02)
+    assert terminal.lines() == [{"v": 1, "argv": ["claude"], "g": 1}]
+    terminal.run(10.0)
+
+    assert terminal.lines() == [{"v": 1, "argv": ["claude"], "g": 1}]
+    first = terminal.reads[0][0]
+    assert first - start == pytest.approx(0.05, abs=0.011)
+    offsets = [at - first for at, _pid in terminal.reads]
+    # Each read lands on the first poll at or after it is due; later reads
+    # count from the poll before them, so the steps add up.
+    assert offsets[:8] == pytest.approx(
+        [0.0, 0.05, 0.1, 0.2, 0.5, 1.0, 3.0, 5.0], abs=0.04
+    )
+    assert {pid for _at, pid in terminal.reads} == {555}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_reporter_corrects_a_read_before_the_exec_within_150_ms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Report the program within 150 ms of the job's start when the first read
+    finds the shell's copy, waking as the loop does. With the view's 250 ms
+    dwell and about 90 ms for a shell to start a job, its logo shows within
+    500 ms of Enter."""
+    module = _load_unix_pseudoterminal_module()
+    clock = _Clock()
+    terminal = _Terminal(module, monkeypatch, clock)
+    reporter = terminal.reporter
+    terminal.argv[555] = [b"-zsh"]
+    # The line's echo is the last event; the job then takes the terminal.
+    reporter.poll(True)
+    terminal.group = 555
+    start = clock.now
+
+    while len(terminal.wire.splitlines()) < 2 and clock.now - start < 1.0:
+        clock.now += reporter.timeout(module._SELECT_TIMEOUT_SECONDS)
+        if terminal.reads:
+            # The job has exec'd since the first read.
+            terminal.argv[555] = [b"claude"]
+        reporter.poll(False)
+
+    assert terminal.lines() == [
+        {"v": 1, "argv": ["-zsh"], "g": 1},
+        {"v": 1, "argv": ["claude"], "g": 1},
+    ]
+    assert clock.now - start <= 0.15 + 1e-9
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_reporter_reports_an_argv_that_changes_on_a_later_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Send a new line when a launcher has exec'd the program in place."""
+    module = _load_unix_pseudoterminal_module()
+    terminal = _Terminal(module, monkeypatch, _Clock())
+    terminal.argv[555] = [b"env", b"node", b"/x/bin/pi"]
+
+    terminal.group = 555
+    terminal.run(0.1)
+    terminal.argv[555] = [b"node", b"/x/bin/pi"]
+    terminal.run(0.3)
+
+    assert terminal.lines() == [
+        {"v": 1, "argv": ["env", "node", "/x/bin/pi"], "g": 1},
+        {"v": 1, "argv": ["node", "/x/bin/pi"], "g": 1},
+    ]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_reporter_reports_the_shell_back_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Send the clear line on the first poll that sees the shell's group again."""
+    module = _load_unix_pseudoterminal_module()
+    terminal = _Terminal(module, monkeypatch, _Clock())
+    terminal.argv[555] = [b"lazygit"]
+    terminal.group = 555
+    terminal.run(0.1)
+
+    terminal.group = _SHELL_PID
+    terminal.reporter.poll(False)
+
+    assert terminal.lines() == [
+        {"v": 1, "argv": ["lazygit"], "g": 1},
+        {"v": 1, "argv": []},
+    ]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_reporter_reports_an_unreadable_group_with_no_argv(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Report a group whose first read fails by its number alone; a failed
+    reread keeps what was reported."""
+    module = _load_unix_pseudoterminal_module()
+    terminal = _Terminal(module, monkeypatch, _Clock())
+    terminal.argv[555] = [b"vim"]
+    terminal.group = 555
+    terminal.run(0.3)
+
+    # Another user's program (sudo) comes to the front without the shell between.
+    terminal.group = 666
+    terminal.run(2.0)
+    assert terminal.lines() == [
+        {"v": 1, "argv": ["vim"], "g": 1},
+        {"v": 1, "argv": [], "g": 2},
+    ]
+
+    # A program read once and unreadable later keeps its line.
+    terminal.argv[777] = [b"node"]
+    terminal.group = 777
+    terminal.run(0.1)
+    terminal.argv[777] = None
+    terminal.run(3.0)
+    assert terminal.lines()[2:] == [{"v": 1, "argv": ["node"], "g": 3}]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_reporter_reports_an_unreadable_group_after_the_shell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tell an unreadable program from the shell: its line has its number."""
+    module = _load_unix_pseudoterminal_module()
+    terminal = _Terminal(module, monkeypatch, _Clock())
+
+    terminal.group = 666
+    terminal.run(2.0)
+
+    assert terminal.lines() == [{"v": 1, "argv": [], "g": 1}]
+    assert len(terminal.reads) >= 3
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_reporter_numbers_each_new_group_and_never_sends_its_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Give 1, 2, 3 to three jobs in turn, whatever their group ids."""
+    module = _load_unix_pseudoterminal_module()
+    terminal = _Terminal(module, monkeypatch, _Clock())
+
+    for pgid, name in ((4321, b"vim"), (4400, b"htop"), (5000, b"vim")):
+        terminal.argv[pgid] = [name]
+        terminal.group = pgid
+        terminal.run(0.1)
+        terminal.gone.add(pgid)
+        terminal.group = _SHELL_PID
+        terminal.run(0.05)
+
+    assert terminal.lines() == [
+        {"v": 1, "argv": ["vim"], "g": 1},
+        {"v": 1, "argv": []},
+        {"v": 1, "argv": ["htop"], "g": 2},
+        {"v": 1, "argv": []},
+        {"v": 1, "argv": ["vim"], "g": 3},
+        {"v": 1, "argv": []},
+    ]
+    for pgid in (b"4321", b"4400", b"5000"):
+        assert pgid not in terminal.wire
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_reporter_gives_a_job_brought_back_its_number_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Number a suspended job the same when ``fg`` brings it back, even after
+    another job, and a new job after it the next number."""
+    module = _load_unix_pseudoterminal_module()
+    terminal = _Terminal(module, monkeypatch, _Clock())
+    terminal.argv[555] = [b"vim"]
+    terminal.argv[666] = [b"less"]
+    terminal.argv[777] = [b"htop"]
+
+    # vim, Ctrl-Z; less, Ctrl-Z; fg %1; Ctrl-Z; fg %2.
+    for pgid in (555, 666, 555, 666):
+        terminal.group = pgid
+        terminal.run(0.1)
+        terminal.group = _SHELL_PID
+        terminal.run(0.05)
+    terminal.group = 777
+    terminal.run(0.1)
+
+    assert terminal.lines() == [
+        {"v": 1, "argv": ["vim"], "g": 1},
+        {"v": 1, "argv": []},
+        {"v": 1, "argv": ["less"], "g": 2},
+        {"v": 1, "argv": []},
+        {"v": 1, "argv": ["vim"], "g": 1},
+        {"v": 1, "argv": []},
+        {"v": 1, "argv": ["less"], "g": 2},
+        {"v": 1, "argv": []},
+        {"v": 1, "argv": ["htop"], "g": 3},
+    ]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_reporter_gives_a_new_number_to_a_group_id_used_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Forget a group once it is gone, so a new job that gets its id is new."""
+    module = _load_unix_pseudoterminal_module()
+    terminal = _Terminal(module, monkeypatch, _Clock())
+    terminal.argv[555] = [b"vim"]
+    terminal.group = 555
+    terminal.run(0.1)
+
+    # The job ends: the shell takes the terminal back once it has reaped it.
+    terminal.gone.add(555)
+    terminal.group = _SHELL_PID
+    terminal.run(0.05)
+    assert 555 in terminal.signalled
+    # Much later the system gives the same id to the next job.
+    terminal.gone.discard(555)
+    terminal.argv[555] = [b"htop"]
+    terminal.group = 555
+    terminal.run(0.1)
+
+    assert terminal.lines()[-1] == {"v": 1, "argv": ["htop"], "g": 2}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_reporter_keeps_the_numbers_of_eight_groups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep the eight newest groups; the oldest gets a new number when it comes back."""
+    module = _load_unix_pseudoterminal_module()
+    terminal = _Terminal(module, monkeypatch, _Clock())
+    groups = [600 + index for index in range(9)]
+    for pgid in groups:
+        terminal.argv[pgid] = [str(pgid).encode()]
+        terminal.group = pgid
+        terminal.run(0.1)
+        terminal.group = _SHELL_PID
+        terminal.run(0.05)
+
+    # The newest is still known, the oldest no longer.
+    for pgid in (groups[-1], groups[0]):
+        terminal.group = pgid
+        terminal.run(0.1)
+        terminal.group = _SHELL_PID
+        terminal.run(0.05)
+
+    numbers = [json.loads(raw).get("g") for raw in bytes(terminal.wire).splitlines()]
+    assert [number for number in numbers if number is not None] == [
+        *range(1, 10),
+        9,
+        10,
+    ]
+    assert module._FOREGROUND_GROUPS_KEPT == 8
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+@pytest.mark.parametrize("group", [OSError(errno.ENOTTY, "no tty"), 0, -1])
+def test_reporter_ignores_a_foreground_it_cannot_tell(
+    monkeypatch: pytest.MonkeyPatch, group: int | BaseException
+) -> None:
+    """Keep what was reported when ``tcgetpgrp`` fails or names no group.
+
+    No read stays due then: past the fast checks the loop waits its default
+    again instead of polling without a pause.
+    """
+    module = _load_unix_pseudoterminal_module()
+    clock = _Clock()
+    terminal = _Terminal(module, monkeypatch, clock)
+    terminal.argv[555] = [b"less"]
+    terminal.group = 555
+    terminal.run(0.1)
+    reads = len(terminal.reads)
+
+    terminal.group = group
+    terminal.run(3.0, events=True)
+    clock.now += 0.31
+
+    assert terminal.lines() == [{"v": 1, "argv": ["less"], "g": 1}]
+    assert terminal.reporter.timeout(0.5) == 0.5
+    terminal.run(60.0, step=0.5)
+    assert terminal.reporter.timeout(0.5) == 0.5
+    assert len(terminal.reads) == reads
+
+    # The same group told again is read again, and its line is not sent twice.
+    terminal.group = 555
+    terminal.run(0.1)
+    assert len(terminal.reads) > reads
+    assert terminal.lines() == [{"v": 1, "argv": ["less"], "g": 1}]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_reporter_times_the_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wait the default when idle, 20 ms after events, and up to a due read."""
+    module = _load_unix_pseudoterminal_module()
+    clock = _Clock()
+    terminal = _Terminal(module, monkeypatch, clock)
+    reporter = terminal.reporter
+
+    assert reporter.timeout(0.5) == 0.5
+    reporter.poll(True)
+    assert reporter.timeout(0.5) == pytest.approx(0.02)
+    assert reporter.timeout(0.01) == pytest.approx(0.01)
+    clock.now += 0.31
+    assert reporter.timeout(0.5) == 0.5
+
+    terminal.argv[555] = [b"pi"]
+    terminal.group = 555
+    reporter.poll(False)
+    clock.now += 0.03
+    assert reporter.timeout(0.5) == pytest.approx(0.02)
+    clock.now += 0.1
+    # Past due: never below zero.
+    assert reporter.timeout(0.5) == 0.0
+    reporter.poll(False)
+    assert reporter.timeout(0.5) == pytest.approx(0.05)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_reporter_checks_fast_only_while_the_shell_is_in_front(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep the 20 ms checks for the shell, where a job can start; a program
+    that writes goes by its reads alone, and its end is still told at once."""
+    module = _load_unix_pseudoterminal_module()
+    clock = _Clock()
+    terminal = _Terminal(module, monkeypatch, clock)
+    reporter = terminal.reporter
+    terminal.argv[555] = [b"node"]
+    terminal.group = 555
+    terminal.run(2.0)
+
+    # Twenty seconds of a program that writes ten times a second, woken as the
+    # loop wakes: by a write, by the fast checks or by a read that is due.
+    end = clock.now + 20.0
+    next_write = clock.now + 0.1
+    turns = 0
+    while clock.now < end:
+        wait = reporter.timeout(module._SELECT_TIMEOUT_SECONDS)
+        events = next_write <= clock.now + wait
+        clock.now = next_write if events else clock.now + wait
+        if events:
+            next_write += 0.1
+        reporter.poll(events)
+        turns += 1
+    # One turn per write and one per read; the fast checks would add four
+    # turns to each write.
+    assert turns < 20 * 10 + 20
+    assert terminal.lines() == [{"v": 1, "argv": ["node"], "g": 1}]
+
+    # It ends: the shell's prompt is the event that tells it, at once.
+    terminal.group = _SHELL_PID
+    reporter.poll(True)
+    assert terminal.lines()[-1] == {"v": 1, "argv": []}
+    assert reporter.timeout(0.5) == pytest.approx(0.02)
+    clock.now += 0.31
+    assert reporter.timeout(0.5) == 0.5
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_reporter_checks_fast_after_input_whatever_group_is_in_front(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Catch a silent job that a nested shell starts after Enter within 100 ms,
+    as from the pty child's own prompt."""
+    module = _load_unix_pseudoterminal_module()
+    clock = _Clock()
+    terminal = _Terminal(module, monkeypatch, clock)
+    reporter = terminal.reporter
+    # ``bash`` started from zsh: its own group, reported, and past the reads
+    # that follow its start.
+    terminal.argv[555] = [b"bash", b"--norc"]
+    terminal.group = 555
+    terminal.run(2.0)
+    assert terminal.lines() == [{"v": 1, "argv": ["bash", "--norc"], "g": 1}]
+
+    # Its output alone opens no fast checks.
+    reporter.poll(True)
+    assert reporter.timeout(0.5) == 0.5
+    # Input does, for 300 ms: ``cd``, which starts no job.
+    reporter.poll(True, True)
+    assert reporter.timeout(0.5) == pytest.approx(0.02)
+    clock.now += 0.31
+    assert reporter.timeout(0.5) == 0.5
+
+    # Enter, and the nested shell starts a silent job.
+    reporter.poll(True, True)
+    entered = clock.now
+    clock.now += 0.005
+    terminal.argv[556] = [b"sleep", b"100"]
+    terminal.group = 556
+    while len(terminal.lines()) < 2 and clock.now < entered + 1.0:
+        clock.now += reporter.timeout(module._SELECT_TIMEOUT_SECONDS)
+        reporter.poll(False)
+    assert terminal.lines()[-1] == {"v": 1, "argv": ["sleep", "100"], "g": 2}
+    # 20 ms to see the group, and its 50 ms to settle.
+    assert clock.now - entered < 0.1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_reporter_closes_the_channel_on_an_error_it_does_not_expect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Close the channel, raise nothing, and stop checking: the terminal goes on."""
+    module = _load_unix_pseudoterminal_module()
+    clock = _Clock()
+    terminal = _Terminal(module, monkeypatch, clock)
+
+    def read_argv(_pid: int) -> list[bytes] | None:
+        """Fail as nothing in the reader should."""
+        raise RuntimeError("unexpected")
+
+    terminal.reporter._read_argv = read_argv
+    terminal.argv[555] = [b"vim"]
+    terminal.group = 555
+    terminal.run(0.2)
+
+    assert terminal.channel.closed
+    assert terminal.wire == b""
+    assert terminal.reporter.timeout(0.5) == 0.5
+    terminal.group = OSError("must not be asked")
+    terminal.run(1.0, events=True)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_reporter_closes_the_channel_when_its_clock_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Give the loop its default wait and close the channel, raising nothing."""
+    module = _load_unix_pseudoterminal_module()
+    terminal = _Terminal(module, monkeypatch, _Clock())
+
+    def now() -> float:
+        """Fail as `monotonic` never does."""
+        raise ValueError("no clock")
+
+    terminal.reporter._now = now
+
+    assert terminal.reporter.timeout(0.5) == 0.5
+    assert terminal.channel.closed
+    terminal.reporter.poll(True)
+    assert terminal.wire == b""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_reporter_stops_with_a_closed_channel(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stop checking the foreground once nobody reads the reports."""
+    module = _load_unix_pseudoterminal_module()
+    terminal = _Terminal(module, monkeypatch, _Clock())
+    terminal.argv[555] = [b"pi"]
+    terminal.group = 555
+    terminal.run(0.1)
+    terminal.channel.closed = True
+
+    terminal.group = OSError("must not be asked")
+    terminal.run(1.0, events=True)
+
+    assert terminal.reporter.timeout(0.5) == 0.5
+    assert len(terminal.reads) == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+@pytest.mark.parametrize("value", ["", "x", "3", "-1", "2", " "])
+def test_foreground_channel_is_not_opened_for_a_bad_value(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    """Remove the variable and open nothing for a value that names no free fd."""
+    module = _load_unix_pseudoterminal_module()
+    monkeypatch.setenv(_FOREGROUND_VARIABLE, value)
+
+    assert module._open_foreground_channel() is None
+    assert _FOREGROUND_VARIABLE not in os.environ
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_foreground_channel_is_not_opened_for_a_closed_descriptor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Open nothing when the named descriptor is not open."""
+    module = _load_unix_pseudoterminal_module()
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    os.close(write_end)
+    monkeypatch.setenv(_FOREGROUND_VARIABLE, str(max(read_end, write_end)))
+
+    assert module._open_foreground_channel() is None
+    assert _FOREGROUND_VARIABLE not in os.environ
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_foreground_channel_is_kept_from_the_shell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Make the descriptor non-inheritable and non-blocking, and drop the variable."""
+    module = _load_unix_pseudoterminal_module()
+    ours, peer = socket.socketpair()
+    try:
+        os.set_inheritable(ours.fileno(), True)
+        monkeypatch.setenv(_FOREGROUND_VARIABLE, str(ours.fileno()))
+
+        channel = module._open_foreground_channel()
+
+        assert channel is not None
+        assert channel.fd == ours.fileno()
+        assert not os.get_inheritable(ours.fileno())
+        assert not os.get_blocking(  # ty: ignore[possibly-missing-attribute]
+            ours.fileno()
+        )
+        assert _FOREGROUND_VARIABLE not in os.environ
+    finally:
+        ours.close()
+        peer.close()
+
+
+class _SleepingSelector(_ScriptedSelector):
+    """Scripted selector that records each timeout and lets it pass on `clock`.
+
+    A turn without events takes its whole timeout; a turn with one returns at
+    once.
+    """
+
+    def __init__(self, script: Sequence[int | None], clock: _Clock) -> None:
+        """Initialize with the turns to report and the clock to move."""
+        super().__init__(script)
+        self.clock = clock
+        self.timeouts: list[float | None] = []
+
+    @override
+    def select(self, _timeout: float | None = None) -> list[tuple[object, int]]:
+        """Record the timeout, then report the turn and move the clock."""
+        self.timeouts.append(_timeout)
+        events = super().select(_timeout)
+        if not events and _timeout is not None:
+            self.clock.now += _timeout
+        return events
+
+
+def test_main_without_the_variable_never_checks_the_foreground(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Run today's loop when not asked: no group check, no import, fixed waits."""
+    module = _load_module_for_scripted_main(monkeypatch)
+    monkeypatch.delenv(_FOREGROUND_VARIABLE, raising=False)
+    selector = _SleepingSelector((None, None, module._STDIN), _Clock())
+    calls: list[str] = []
+
+    def forbidden(name: str) -> Callable[..., object]:
+        """Return a stand-in that records a call that must not happen."""
+
+        def call(*_args: object) -> object:
+            """Record the call and fail."""
+            calls.append(name)
+            raise AssertionError(name)
+
+        return call
+
+    monkeypatch.setattr(module, "DefaultSelector", lambda: selector)
+    for name in ("tcgetpgrp", "import_module", "fstat", "set_inheritable"):
+        monkeypatch.setattr(module, name, forbidden(name), raising=False)
+
+    with pytest.raises(SystemExit) as raised:
+        module.main()
+
+    assert raised.value.code == 0
+    assert calls == []
+    assert selector.timeouts == [module._SELECT_TIMEOUT_SECONDS] * 3
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_main_reports_the_foreground_and_waits_for_due_reads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Report a program in front from the start, and wake up when a read is due."""
+    module = _load_module_for_scripted_main(monkeypatch)
+    clock = _Clock()
+    selector = _SleepingSelector((None, None, None, None, module._STDIN), clock)
+    reads: list[int] = []
+    ours, peer = socket.socketpair()
+
+    def read_argv(pid: int) -> list[bytes] | None:
+        """Read the program that the stand-in group runs."""
+        reads.append(pid)
+        return [b"prog", b"arg"]
+
+    try:
+        peer.setblocking(False)
+        monkeypatch.setenv(_FOREGROUND_VARIABLE, str(ours.fileno()))
+        monkeypatch.setattr(module, "DefaultSelector", lambda: selector)
+        monkeypatch.setattr(module, "monotonic", clock)
+        monkeypatch.setattr(module, "_argv_reader", lambda: read_argv)
+        monkeypatch.setattr(module, "tcgetpgrp", lambda _fd: 4321, raising=False)
+
+        with pytest.raises(SystemExit) as raised:
+            module.main()
+
+        assert raised.value.code == 0
+        assert _FOREGROUND_VARIABLE not in os.environ
+        assert not os.get_inheritable(ours.fileno())
+        assert peer.recv(4096) == b'{"v":1,"argv":["prog","arg"],"g":1}\n'
+        assert reads == [4321, 4321, 4321]
+        assert selector.timeouts == pytest.approx([0.5, 0.05, 0.05, 0.05, 0.1])
+    finally:
+        ours.close()
+        peer.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_main_checks_fast_after_input_while_another_group_is_in_front(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Give the reporter the turn's input: with a nested shell in front, Enter
+    starts the 20 ms checks, and the turns after it bring no input."""
+    module = _load_module_for_scripted_main(monkeypatch)
+    clock = _Clock()
+    selector = _SleepingSelector((module._STDIN, None, None, module._CMDIO), clock)
+    ours, peer = socket.socketpair()
+
+    def fake_read(fd: int, _size: int) -> bytes:
+        """Type a line on stdin; report EOF elsewhere."""
+        return b"sleep 100\r" if fd == module._STDIN else b""
+
+    def fake_write(fd: int, data: bytes) -> int:
+        """Let the PTY take all input; write reports for real."""
+        return len(data) if fd == 99 else os.write(fd, data)
+
+    try:
+        peer.setblocking(False)
+        monkeypatch.setenv(_FOREGROUND_VARIABLE, str(ours.fileno()))
+        monkeypatch.setattr(module, "DefaultSelector", lambda: selector)
+        monkeypatch.setattr(module, "monotonic", clock)
+        monkeypatch.setattr(module, "read", fake_read)
+        monkeypatch.setattr(module, "write", fake_write)
+        monkeypatch.setattr(module, "_argv_reader", lambda: lambda _pid: [b"bash"])
+        # The nested shell's group, not the pty child's (1234).
+        monkeypatch.setattr(module, "tcgetpgrp", lambda _fd: 4321, raising=False)
+
+        with pytest.raises(SystemExit) as raised:
+            module.main()
+
+        assert raised.value.code == 0
+        # Without the input, the second turn would wait for the read, 50 ms.
+        assert selector.timeouts == pytest.approx([0.5, 0.02, 0.02, 0.01])
+    finally:
+        ours.close()
+        peer.close()
 
 
 def _marker(seconds: int) -> str:
@@ -1474,3 +2975,408 @@ def test_real_proxy_reports_the_child_exit_status_while_input_is_pending(
         assert process.wait(timeout=5) == 7
         assert process.stderr is not None
         assert process.stderr.read() == b""
+
+
+@contextmanager
+def _spawn_reporting_proxy(
+    marker: str, reports: int
+) -> Iterator[tuple[subprocess.Popen[bytes], int]]:
+    """Spawn a real proxy running `_JOB_SHELL`, asked to report on fd 4.
+
+    `reports` becomes the proxy's descriptor 4. The test keeps its own copy;
+    the caller closes it. On exit, as `_spawn_proxy`, no process with
+    `marker` may survive.
+    """
+    cmd_read, cmd_write = os.pipe()
+    process: subprocess.Popen[bytes] | None = None
+
+    def preexec() -> None:
+        """Put the command pipe on descriptor 3 and the reports on 4.
+
+        Both are first copied above 4, so that neither copy can overwrite
+        the other's source.
+        """
+        sources = [
+            fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 10)  # ty: ignore[possibly-missing-attribute]
+            for fd in (cmd_read, reports)
+        ]
+        os.dup2(sources[0], 3)
+        os.dup2(sources[1], 4)
+
+    try:
+        process = subprocess.Popen(
+            [sys.executable, str(_module_path()), sys.executable, "-c", _JOB_SHELL],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            preexec_fn=preexec,  # noqa: PLW1509
+            pass_fds=(3, 4),
+            close_fds=True,
+            env={**os.environ, _FOREGROUND_VARIABLE: "4"},
+        )
+        os.close(cmd_read)
+        cmd_read = -1
+        yield process, cmd_write
+    finally:
+        if cmd_read >= 0:
+            with suppress(OSError):
+                os.close(cmd_read)
+        with suppress(OSError):
+            os.close(cmd_write)
+        if process is not None:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            # Closed here, not when the object is collected: a test counts
+            # this process's descriptors.
+            for pipe in (process.stdin, process.stdout, process.stderr):
+                if pipe is not None:
+                    with suppress(OSError):
+                        pipe.close()
+        survivors = subprocess.run(
+            ["pgrep", "-f", marker],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        for line in survivors.stdout.splitlines():
+            with suppress(ValueError, ProcessLookupError):
+                os.kill(int(line), 9)
+        assert survivors.returncode != 0 or not survivors.stdout.strip()
+
+
+class _ReportWatch:
+    """Reads a reporting proxy's output and its reports, with arrival times."""
+
+    def __init__(
+        self, process: subprocess.Popen[bytes], reports: socket.socket | None
+    ) -> None:
+        """Watch `process`'s stdout and, if given, the test's end of fd 4."""
+        if process.stdout is None or process.stdin is None:
+            raise AssertionError("proxy pipes are unavailable")
+        self.process = process
+        self.stdout = process.stdout
+        self.stdin = process.stdin
+        self.reports = reports
+        self.output = bytearray()
+        self.lines: list[tuple[float, object]] = []
+        self._pending = b""
+        self._marks: list[tuple[float, int]] = []
+
+    def send(self, *argv: str) -> None:
+        """Have the shell run `argv` as a job."""
+        self.stdin.write("\t".join(argv).encode() + b"\n")
+        self.stdin.flush()
+
+    def _pump(self, timeout: float) -> None:
+        """Read whatever arrives within `timeout` seconds."""
+        output = self.stdout.fileno()
+        reports = -1 if self.reports is None else self.reports.fileno()
+        sources = [output] if reports < 0 else [output, reports]
+        readable, _, _ = select.select(sources, [], [], max(timeout, 0.0))
+        now = time.monotonic()
+        if reports in readable and self.reports is not None:
+            data = self.reports.recv(65536)
+            if data:
+                self._pending += data
+                *complete, self._pending = self._pending.split(b"\n")
+                self.lines.extend((now, json.loads(line)) for line in complete)
+            else:
+                self.reports = None
+        if output in readable:
+            data = os.read(output, 65536)
+            if not data:
+                raise AssertionError(
+                    f"proxy output ended: {bytes(self.output)[-200:]!r}"
+                )
+            self.output += data
+            self._marks.append((now, len(self.output)))
+
+    def output_time(self, token: bytes, start: int = 0, limit: float = 5.0) -> float:
+        """Return when the output after `start` first held `token`.
+
+        The terminal turns each line feed into CR LF, so tokens leave it out.
+        """
+        deadline = time.monotonic() + limit
+        while (found := self.output.find(token, start)) < 0:
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"no {token!r} in {bytes(self.output)[-200:]!r}")
+            self._pump(deadline - time.monotonic())
+        return next(at for at, size in self._marks if size >= found + len(token))
+
+    def report_time(self, count: int, limit: float = 5.0) -> float:
+        """Return when the `count`-th report arrived."""
+        deadline = time.monotonic() + limit
+        while len(self.lines) < count:
+            if time.monotonic() > deadline:
+                raise TimeoutError(
+                    f"{len(self.lines)} reports: {self.lines!r}, "
+                    f"output: {bytes(self.output)[-200:]!r}"
+                )
+            self._pump(deadline - time.monotonic())
+        return self.lines[count - 1][0]
+
+    def report_time_of(self, report: object, limit: float = 5.0) -> float:
+        """Return when `report` first arrived."""
+        deadline = time.monotonic() + limit
+        while not any(line == report for _at, line in self.lines):
+            if time.monotonic() > deadline:
+                raise TimeoutError(
+                    f"no {report!r} in {self.lines!r}, "
+                    f"output: {bytes(self.output)[-200:]!r}"
+                )
+            self._pump(deadline - time.monotonic())
+        return next(at for at, line in self.lines if line == report)
+
+    def wait(self, seconds: float) -> None:
+        """Keep reading for `seconds`."""
+        deadline = time.monotonic() + seconds
+        while (left := deadline - time.monotonic()) > 0:
+            self._pump(left)
+
+    def finish(self) -> tuple[int, bytes]:
+        """End the shell and return the proxy's exit status and its stderr."""
+        self.send("exit")
+        returncode = self.process.wait(timeout=5)
+        stderr = self.process.stderr
+        assert stderr is not None
+        return returncode, stderr.read()
+
+
+def _job_marker(seconds: str) -> str:
+    """Return a sleep duration of about `seconds` that no other process uses."""
+    return f"{seconds}{os.getpid():07d}{next(_MARKER_COUNT) % 100:02d}"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_real_proxy_reports_a_job_and_the_shell_coming_back() -> None:
+    """Report a job within 300 ms of its start, and the shell within 300 ms of its end."""
+    marker = _job_marker("0.6")
+    ours, theirs = socket.socketpair()
+    try:
+        with _spawn_reporting_proxy(marker, theirs.fileno()) as (process, _cmd):
+            theirs.close()
+            watch = _ReportWatch(process, ours)
+            watch.output_time(b"READY")
+            # The shell got neither the descriptor nor the variable.
+            assert b"FD4 closed VARIABLE unset" in watch.output
+
+            mark = len(watch.output)
+            watch.send("sleep", marker)
+            started = watch.output_time(b"START", mark)
+            # The shell's first job: group number 1.
+            program = {"v": 1, "argv": ["sleep", marker], "g": 1}
+            reported = watch.report_time_of(program)
+            ended = watch.output_time(b"DONE", mark)
+            cleared = watch.report_time_of({"v": 1, "argv": []})
+            returncode, stderr = watch.finish()
+
+            lines = [line for _at, line in watch.lines]
+            # On a slow machine the first read can come before the job's
+            # exec and report the shell's copy; a later read corrects it.
+            assert lines[-2:] == [program, {"v": 1, "argv": []}]
+            assert reported - started < 0.3
+            assert ended - started >= 0.5
+            assert cleared - ended < 0.3
+            assert (returncode, stderr) == (0, b"")
+    finally:
+        ours.close()
+        theirs.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_real_proxy_numbers_two_jobs_in_turn() -> None:
+    """Give the second job the next number, and send no group id."""
+    marker = _job_marker("0.4")
+    ours, theirs = socket.socketpair()
+    try:
+        with _spawn_reporting_proxy(marker, theirs.fileno()) as (process, _cmd):
+            theirs.close()
+            watch = _ReportWatch(process, ours)
+            watch.output_time(b"READY")
+
+            for number in (1, 2):
+                mark = len(watch.output)
+                watch.send("sleep", marker)
+                watch.report_time_of({"v": 1, "argv": ["sleep", marker], "g": number})
+                watch.output_time(b"DONE", mark)
+                watch.wait(0.3)
+            returncode, stderr = watch.finish()
+
+            lines = [line for _at, line in watch.lines]
+            first, second = (
+                lines.index({"v": 1, "argv": ["sleep", marker], "g": number})
+                for number in (1, 2)
+            )
+            assert first < second
+            assert lines[-1] == {"v": 1, "argv": []}
+            assert (returncode, stderr) == (0, b"")
+    finally:
+        ours.close()
+        theirs.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_real_proxy_reports_a_silent_job_of_a_nested_shell_at_once(
+    tmp_path: Path,
+) -> None:
+    """Report a silent job that a shell started from the shell starts, within
+    300 ms of its line, as ``node`` in ``bash`` in zsh."""
+    marker = _job_marker("0.6")
+    nested = tmp_path / "nested_shell.py"
+    nested.write_text(_QUIET_JOB_SHELL, encoding="utf-8")
+    ours, theirs = socket.socketpair()
+    try:
+        with _spawn_reporting_proxy(marker, theirs.fileno()) as (process, _cmd):
+            theirs.close()
+            watch = _ReportWatch(process, ours)
+            watch.output_time(b"READY")
+
+            mark = len(watch.output)
+            watch.send(sys.executable, str(nested))
+            watch.output_time(b"START", mark)
+            # The nested shell's group: its argv is the interpreter's.
+            watch.report_time(1)
+            # Past the reads that follow its start: nothing else wakes the
+            # proxy before the next one, 3 s after the first.
+            watch.wait(1.3)
+
+            watch.send("sleep", marker)
+            sent = time.monotonic()
+            reported = watch.report_time_of({"v": 1, "argv": ["sleep", marker], "g": 2})
+            watch.wait(0.6)
+            watch.send("exit")
+            watch.output_time(b"DONE", mark)
+            watch.report_time_of({"v": 1, "argv": []})
+            returncode, stderr = watch.finish()
+
+            # The nested shell, its job, and the shell's line at the end.
+            groups = {
+                line.get("g") for _at, line in watch.lines if isinstance(line, dict)
+            }
+            assert groups == {1, 2, None}
+            assert reported - sent < 0.3
+            assert (returncode, stderr) == (0, b"")
+    finally:
+        ours.close()
+        theirs.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_real_proxy_does_not_report_a_short_job() -> None:
+    """Report nothing for a job of 10 ms, as for ``ls``."""
+    marker = _job_marker("0.01")
+    ours, theirs = socket.socketpair()
+    try:
+        with _spawn_reporting_proxy(marker, theirs.fileno()) as (process, _cmd):
+            theirs.close()
+            watch = _ReportWatch(process, ours)
+            watch.output_time(b"READY")
+
+            mark = len(watch.output)
+            watch.send("sleep", marker)
+            watch.output_time(b"DONE", mark)
+            watch.wait(0.4)
+            returncode, stderr = watch.finish()
+
+            assert watch.lines == []
+            assert (returncode, stderr) == (0, b"")
+    finally:
+        ours.close()
+        theirs.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+@pytest.mark.usefixtures("_deadline")
+def test_real_proxy_keeps_proxying_while_nobody_reads_the_reports() -> None:
+    """Deliver all output while descriptor 4 is full and never read."""
+    marker = _job_marker("0.2")
+    read_end, write_end = os.pipe()
+    try:
+        os.set_blocking(write_end, False)  # ty: ignore[possibly-missing-attribute]
+        with suppress(BlockingIOError):
+            while True:
+                os.write(write_end, bytes(65536))
+        with _spawn_reporting_proxy(marker, write_end) as (process, _cmd):
+            os.close(write_end)
+            write_end = -1
+            watch = _ReportWatch(process, None)
+            watch.output_time(b"READY")
+
+            for _ in range(3):
+                mark = len(watch.output)
+                watch.send("sleep", marker)
+                watch.output_time(b"DONE", mark)
+            mark = len(watch.output)
+            watch.send("flood", str(256 * 1024))
+            watch.output_time(b"FLOODED", mark)
+            returncode, stderr = watch.finish()
+
+            assert bytes(watch.output[mark:]).count(b"o") == 256 * 1024
+            assert (returncode, stderr) == (0, b"")
+    finally:
+        os.close(read_end)
+        if write_end >= 0:
+            os.close(write_end)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_real_proxy_keeps_proxying_after_the_report_reader_closes() -> None:
+    """Go on, silently, when the plugin's end of descriptor 4 is gone."""
+    marker = _job_marker("0.2")
+    ours, theirs = socket.socketpair()
+    try:
+        with _spawn_reporting_proxy(marker, theirs.fileno()) as (process, _cmd):
+            theirs.close()
+            ours.close()
+            watch = _ReportWatch(process, None)
+            watch.output_time(b"READY")
+
+            for _ in range(2):
+                mark = len(watch.output)
+                watch.send("sleep", marker)
+                watch.output_time(b"DONE", mark)
+            mark = len(watch.output)
+            watch.send("flood", str(64 * 1024))
+            watch.output_time(b"FLOODED", mark)
+            returncode, stderr = watch.finish()
+
+            assert (returncode, stderr) == (0, b"")
+    finally:
+        ours.close()
+        theirs.close()
+
+
+def _open_descriptors() -> int:
+    """Return how many descriptors this process has open."""
+    return len(os.listdir("/dev/fd"))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX-only proxy")
+def test_real_proxy_reporting_leaves_nothing_after_20_terminals() -> None:
+    """Open and close 20 reporting terminals with a job in front: nothing leaks."""
+    before = _open_descriptors()
+    for _ in range(20):
+        marker = _job_marker("30.")
+        ours, theirs = socket.socketpair()
+        try:
+            with _spawn_reporting_proxy(marker, theirs.fileno()) as (process, cmd):
+                theirs.close()
+                watch = _ReportWatch(process, ours)
+                watch.output_time(b"READY")
+                watch.send("sleep", marker)
+                watch.report_time(1)
+
+                # The host disconnects with the job still in front.
+                watch.stdin.close()
+                process.stdin = None
+                os.close(cmd)
+                returncode = process.wait(timeout=5)
+                stderr = process.stderr
+                assert stderr is not None
+                assert (returncode, stderr.read()) == (0, b"")
+                assert watch.lines[0][1] == {"v": 1, "argv": ["sleep", marker], "g": 1}
+        finally:
+            ours.close()
+            theirs.close()
+    assert _open_descriptors() == before

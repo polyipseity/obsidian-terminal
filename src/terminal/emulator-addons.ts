@@ -2402,6 +2402,13 @@ export class ProgramStatusAddon implements ITerminalAddon {
   #seen = false;
   /** A report arrived after the user looked: notify even if nothing differs. */
   #renotify = false;
+  /**
+   * A new shell prompt began after the last report, while a record was
+   * kept, and `onPrompt` has not been told.
+   */
+  #prompted = false;
+  /** A report was accepted since the last frame. */
+  #reported = false;
   /** The process has ended. A restarted terminal gets a new addon. */
   #exited = false;
   #disposed = false;
@@ -2460,6 +2467,16 @@ export class ProgramStatusAddon implements ITerminalAddon {
             // a report.
             terminal.input(DETECTION_REPLY, false);
           } else if (this.#store.apply(result)) {
+            if (result.type === "report") {
+              // What the program says now is newer than the prompt before it.
+              this.#prompted = false;
+              this.options.onReport?.();
+              // Every report is told at the frame, also one that changes
+              // nothing shown; output parsed after the end is not.
+              if (!this.#exited) {
+                this.#reported = true;
+              }
+            }
             if (this.#exited) {
               // Output the process left behind, parsed after its end: it is
               // not working or waiting, and nothing follows to say so.
@@ -2482,10 +2499,20 @@ export class ProgramStatusAddon implements ITerminalAddon {
         },
       ),
       // OSC 133 `A` marks a new shell prompt: the program that was working
-      // or waiting is gone.
+      // or waiting is gone. A record kept past it (Done, Error) is still
+      // shown, and `onPrompt` hears of the prompt in the same frame.
       promptHandler = terminal.parser.registerOscHandler(133, (payload) => {
-        if (payload.startsWith("A") && this.#store.dropTransient()) {
-          this.#schedule();
+        if (payload.startsWith("A")) {
+          const dropped = this.#store.dropTransient();
+          if (
+            this.options.onPrompt !== undefined &&
+            this.#store.mostUrgent() !== null
+          ) {
+            this.#prompted = true;
+          }
+          if (dropped || this.#prompted) {
+            this.#schedule();
+          }
         }
         // Return false so anything else can still see the sequence.
         return false;
@@ -2599,13 +2626,22 @@ export class ProgramStatusAddon implements ITerminalAddon {
 
   #flush(): void {
     const { status } = this,
-      forced = this.#renotify && status !== null;
+      forced = this.#renotify && status !== null,
+      prompted = this.#prompted,
+      reported = this.#reported;
     this.#renotify = false;
-    if (!forced && ProgramStatusAddon.#same(this.#notified, status)) {
-      return;
+    this.#prompted = false;
+    this.#reported = false;
+    if (forced || !ProgramStatusAddon.#same(this.#notified, status)) {
+      this.#notified = status;
+      this.options.onChange(status);
+    } else if (reported) {
+      this.options.onRepeat?.(status);
     }
-    this.#notified = status;
-    this.options.onChange(status);
+    // After the status: the prompt came after every report it holds.
+    if (prompted) {
+      this.options.onPrompt?.();
+    }
   }
 }
 export namespace ProgramStatusAddon {
@@ -2617,6 +2653,29 @@ export namespace ProgramStatusAddon {
      * the status identical.
      */
     readonly onChange: (status: Status | null) => void;
+    /**
+     * Called when the shell marked a new prompt (OSC 133 `A`) after the
+     * last report, while a record is kept: the program that made it has
+     * ended, though Done and Error stay shown. In the frame of `onChange`
+     * and after it, so the status it follows is the one announced; a report
+     * after the prompt in the same frame cancels it. Not a status change:
+     * `onChange` is not called for it.
+     */
+    readonly onPrompt?: (() => void) | undefined;
+    /**
+     * Called at the frame in place of `onChange` when a report was accepted
+     * since the last frame and the status is as last announced: the program
+     * said it again. Before `onPrompt`. Not after the process ended. Not a
+     * status change.
+     */
+    readonly onRepeat?: ((status: Status | null) => void) | undefined;
+    /**
+     * Called as a report is parsed, before the frame that announces it: the
+     * owner can note what was true when the program spoke. `onChange` or
+     * `onRepeat` follows each report at the next frame, except after the
+     * process ended. Not for a query, a clear or a prompt.
+     */
+    readonly onReport?: (() => void) | undefined;
   }
   export interface Status {
     readonly state: State;

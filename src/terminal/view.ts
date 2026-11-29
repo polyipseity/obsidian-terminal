@@ -65,7 +65,8 @@ import {
 } from "obsidian";
 import { mount, unmount } from "svelte";
 import type { DeepWritable } from "ts-essentials";
-import { tabIconId } from "../icons.js";
+import { whileSettingsHold } from "../experiments.js";
+import { ensureProgramIcon, removeProgramIcons, tabIconId } from "../icons.js";
 import { BUNDLE } from "../imports.js";
 import {
   DEFAULT_ENCODING,
@@ -109,6 +110,7 @@ import {
   parseWin32BuildNumber,
   settleConsoleHostBackendOptions,
 } from "./options.js";
+import { ProgramFaceTracker } from "./program-face.js";
 import { PROFILE_PROPERTIES, openProfile } from "./profile-properties.js";
 import {
   CONPTY_READY_TIMEOUT_MS,
@@ -669,6 +671,24 @@ export class TerminalView extends ItemView {
    * one only while the tab shows a status.
    */
   #programStatus: ProgramStatusAddon | null = null;
+  /**
+   * Which logo the tab shows for the program of its newest terminal. There
+   * is one only while Program icon is on.
+   */
+  #programFaces: ProgramFaceTracker<number> | null = null;
+  /**
+   * The `app` the program of the newest terminal names itself by with OSC
+   * 7501, while it runs and the tab shows a status: what a Program icon
+   * turned on starts from. The tracker then binds it to the group of
+   * `#programAppGroup`, or with none to the group the host reports first.
+   * Set only through `#setProgramApp`.
+   */
+  #programApp: string | null = null;
+  /**
+   * The host's number of the group `#programApp` belongs to, known only
+   * between one tracker's end and the next one's start.
+   */
+  #programAppGroup: number | null = null;
 
   public constructor(
     protected readonly context: TerminalPlugin,
@@ -878,6 +898,17 @@ export class TerminalView extends ItemView {
     context.registerEvent(workspace.on("layout-change", dress));
     context.register(
       context.settings.onMutate((value) => isTabStatusShown(value), dress),
+    );
+    // The logos go as Program icon is turned off; a tab draws its own again.
+    context.register(
+      context.settings.onMutate(
+        (value) => value.showProgramIcon,
+        (on) => {
+          if (!on) {
+            removeProgramIcons(context);
+          }
+        },
+      ),
     );
     context.register(() => {
       unloaded = true;
@@ -1161,8 +1192,18 @@ export class TerminalView extends ItemView {
     return this.title;
   }
 
+  /**
+   * The tab's icon: the logo of the program in the terminal while Program
+   * icon is on and a program with a logo is there, else the terminal's own.
+   * A logo is registered here, before Obsidian draws it; if it cannot be,
+   * the terminal's own is drawn instead.
+   */
   public override getIcon(): string {
-    return tabIconId(this.context, this.context.settings.value);
+    const { context } = this,
+      { value } = context.settings,
+      generic = tabIconId(context, value),
+      face = value.showProgramIcon ? (this.#programFaces?.face ?? null) : null;
+    return face === null ? generic : ensureProgramIcon(context, face, generic);
   }
 
   public getViewType(): string {
@@ -1547,6 +1588,14 @@ export class TerminalView extends ItemView {
     });
     this.showTabIconSize();
     this.register(whileTabStatusShown(settings, () => this.showTabStatus()));
+    this.register(
+      whileSettingsHold(
+        settings,
+        (value) => value.showProgramIcon,
+        "Program icon on tabs",
+        () => this.showProgramIcon(),
+      ),
+    );
     /*
      * The icon is Obsidian's to draw, from `getIcon`: it changes when Program
      * status goes from None or to it. The gate above hears the same change;
@@ -1700,6 +1749,60 @@ export class TerminalView extends ItemView {
       // The tab header belongs to the leaf and outlives this view.
       presenter.clear();
     };
+  }
+
+  /**
+   * Shows the logo of the terminal's program on its tab, from now on.
+   *
+   * What belongs to the view starts here and ends in the function this
+   * returns: the face of the tab and its timers. What listens on the
+   * terminal itself starts with each terminal (`startEmulator`). The
+   * program's own `app`, if it named itself already, is kept: the status
+   * tells only of changes. It shows at once where the host never reported,
+   * and elsewhere when the host's replayed line names its group.
+   *
+   * @returns takes all of it back, and draws the tab with its own icon
+   */
+  protected showProgramIcon(): () => void {
+    const tracker = new ProgramFaceTracker({
+      clearTimeout: (handle: number): void => {
+        self.clearTimeout(handle);
+      },
+      onChange: (): void => {
+        this.redrawHeader();
+      },
+      setTimeout: (callback: () => void, milliseconds: number): number =>
+        self.setTimeout(callback, milliseconds),
+    });
+    this.#programFaces = tracker;
+    tracker.resume(this.#programApp, this.#programAppGroup);
+    this.#programAppGroup = null;
+    return (): void => {
+      const shown = tracker.face,
+        group = tracker.nameGroup;
+      tracker.dispose();
+      if (this.#programFaces === tracker) {
+        this.#programFaces = null;
+        if (group === undefined) {
+          // Not one the next tracker can bind to its group: forgotten until
+          // the program's next status.
+          this.#setProgramApp(null);
+        } else {
+          this.#programAppGroup = group;
+        }
+      }
+      if (shown !== null) {
+        this.redrawHeader();
+      }
+    };
+  }
+
+  /** Sets `#programApp`; another name forgets the group of the one before. */
+  #setProgramApp(app: string | null): void {
+    if (app !== this.#programApp) {
+      this.#programAppGroup = null;
+    }
+    this.#programApp = app;
   }
 
   protected startFind(): void {
@@ -2047,9 +2150,19 @@ export class TerminalView extends ItemView {
          * dropped and the detection query gets no answer.
          */
         // Mutable: the addon comes and goes with the feature.
-        let programStatus: ProgramStatusAddon | null = null;
+        let programStatus: ProgramStatusAddon | null = null,
+          // Mutable: what a program said of itself after its end is not news.
+          exited = false;
+        // A new terminal: what the one before it showed is not its program.
+        this.#setProgramApp(null);
+        this.#programFaces?.reset();
         disposer.push(
           whileTabStatusShown(settings, () => {
+            const name = (status: ProgramStatusAddon.Status | null): void => {
+              // The logo of the program that names itself by `app`.
+              this.#setProgramApp(exited ? null : (status?.app ?? null));
+              this.#programFaces?.reported(this.#programApp);
+            };
             const addon = new ProgramStatusAddon({
               onChange: (status): void => {
                 const presenter = this.#tabStatus;
@@ -2057,6 +2170,7 @@ export class TerminalView extends ItemView {
                   // A terminal that was replaced no longer speaks for the tab.
                   return;
                 }
+                name(status);
                 const state = status?.state ?? null;
                 presenter.report(state);
                 if (
@@ -2069,6 +2183,38 @@ export class TerminalView extends ItemView {
                   addon.markSeen();
                 }
               },
+              onPrompt: (): void => {
+                if (this.#programStatus !== addon) {
+                  return;
+                }
+                /*
+                 * A shell is back: where the host does not report, the
+                 * program that named itself has ended, though its Done
+                 * stays. Where it reports, a suspended job keeps its name,
+                 * and under ssh or a container the tracker drops the name
+                 * itself after a short wait; this keeps it until then.
+                 */
+                if (this.#programFaces?.prompted() ?? true) {
+                  this.#setProgramApp(null);
+                }
+              },
+              onRepeat: (status): void => {
+                if (this.#programStatus !== addon || this.#tabStatus === null) {
+                  return;
+                }
+                // The program said the same again: still its name, perhaps
+                // under another group now. Not news for the tab's status.
+                name(status);
+              },
+              onReport: (): void => {
+                if (this.#programStatus !== addon) {
+                  return;
+                }
+                // The program spoke under the group in front now; the frame
+                // that announces it in `onChange` or `onRepeat` may come
+                // after the host's next line.
+                this.#programFaces?.heard();
+              },
             });
             terminal.loadAddon(addon);
             // What waits for a frame of a window must not be lost with it.
@@ -2080,6 +2226,8 @@ export class TerminalView extends ItemView {
             // on, and what the one before it reported is not its status.
             this.#programStatus = addon;
             this.#tabStatus?.report(null);
+            this.#setProgramApp(null);
+            this.#programFaces?.reported(null);
             return (): void => {
               unfollow();
               addon.dispose();
@@ -2087,9 +2235,46 @@ export class TerminalView extends ItemView {
               if (this.#programStatus === addon) {
                 this.#programStatus = null;
                 this.#tabStatus?.report(null);
+                this.#setProgramApp(null);
+                this.#programFaces?.reported(null);
               }
             };
           }),
+        );
+        /*
+         * The program in the terminal's foreground, as the PTY host reports
+         * it, only while Program icon is on and only from a terminal that was
+         * started while it was (`reportForegroundProgram` at spawn). The
+         * reports hold the program's argv: they go to the face of the tab and
+         * nowhere else.
+         */
+        disposer.push(
+          whileSettingsHold(
+            settings,
+            (value) => value.showProgramIcon,
+            "Program icon on tabs",
+            () => {
+              // Mutable: the pseudoterminal comes later, and this may stop first.
+              let stopped = false,
+                off: (() => void) | null = null;
+              pseudoterminal.then((pty) => {
+                if (stopped) {
+                  return;
+                }
+                off =
+                  pty.onForegroundProgram?.((program) => {
+                    if (!stopped && this.emulator === emulator) {
+                      this.#programFaces?.detected(program);
+                    }
+                  }) ?? null;
+              }, noop);
+              return (): void => {
+                stopped = true;
+                off?.();
+                off = null;
+              };
+            },
+          ),
         );
         pseudoterminal
           .then(async (pty0) => ({
@@ -2110,7 +2295,13 @@ export class TerminalView extends ItemView {
           .then(
             ({ code, startupFailure }) => {
               // The program is gone: it is no longer working or waiting.
+              exited = true;
               programStatus?.processExited();
+              if (this.emulator === emulator) {
+                // Nor is its logo the tab's.
+                this.#setProgramApp(null);
+                this.#programFaces?.reset();
+              }
               // Closing or replacing the view intentionally kills its old PTY.
               // ConPTY owns failures it already announced during startup.
               if (this.emulator !== emulator || startupFailure === "notified") {
