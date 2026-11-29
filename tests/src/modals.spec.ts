@@ -1,16 +1,19 @@
 import {
   KeymappingEditModal,
+  ProfileListModal,
   ProfileModal,
   TerminalOptionsModal,
 } from "../../src/modals.js";
+import { WINDOWS_CMD_PATH } from "../../src/magic.js";
 import * as doctor from "../../src/terminal/win32-doctor.js";
 import { Keymap, Scope } from "../mocks/obsidian.js";
 import { Settings } from "../../src/settings-data.js";
-import { DropdownComponent, Setting } from "obsidian";
+import { DropdownComponent, FuzzySuggestModal, Setting } from "obsidian";
 import { UpdatableUI } from "@polyipseity/obsidian-plugin-library";
 import {
   DEFAULT_TERMINAL_OPTIONS,
   PROFILE_PRESETS,
+  PROFILE_PRESET_ORDERED_KEYS,
 } from "../../src/terminal/profile-presets.js";
 import {
   capturePythonRows,
@@ -269,6 +272,364 @@ describe("profile editor Windows-only rows", () => {
     },
   );
 });
+
+describe("profile editor executable reset", () => {
+  // An id that the profile list hands out; no preset has it.
+  const UUID = "3f2b8c1e-5d4a-4e6f-9a7b-1c2d3e4f5a6b";
+
+  afterEach(() => {
+    platform.current = "win32";
+    vi.restoreAllMocks();
+  });
+
+  function control<T>(value: T | undefined, what: string): T {
+    if (value === void 0) throw new Error(`Missing: ${what}`);
+    return value;
+  }
+
+  async function openEditor(
+    profile: Settings.Profile,
+    id?: string | null,
+  ): Promise<{
+    readonly field: () => HTMLInputElement;
+    readonly modal: PythonProfileModal;
+    readonly reset: () => Promise<void>;
+    readonly saved: () => Settings.Profile | undefined;
+    readonly type: (value: string) => Promise<void>;
+  }> {
+    const rows = capturePythonRows(),
+      saved = vi.fn<(profile: Settings.Profile) => void>(),
+      modal = new PythonProfileModal(
+        await pythonSettingsContext(),
+        profile,
+        saved,
+        undefined,
+        id,
+      );
+    modal.renderPython();
+    const row = (): NonNullable<ReturnType<typeof rows.get>> =>
+        control(
+          rows.get(`components.profile.${modal.profile.type}.executable`),
+          "executable row",
+        ),
+      saveOnce = async (act: () => void): Promise<void> => {
+        const before = saved.mock.calls.length;
+        act();
+        await vi.waitFor(() => {
+          expect(saved.mock.calls.length).toBeGreaterThan(before);
+        });
+      };
+    return {
+      field: () => control(row().texts[0], "executable field").inputEl,
+      modal,
+      reset: async () =>
+        saveOnce(() => {
+          control(
+            row().extraButtons[0],
+            "executable reset",
+          ).extraSettingsEl.click();
+        }),
+      saved: () => saved.mock.lastCall?.[0],
+      type: async (value) =>
+        saveOnce(() => {
+          typePythonValue(row().texts[0], value);
+        }),
+    };
+  }
+
+  it("restores cmd for a cleared win32ExternalDefault", async () => {
+    const editor = await openEditor(
+      { ...PROFILE_PRESETS.win32ExternalDefault, executable: "" },
+      "win32ExternalDefault",
+    );
+    expect(editor.field().value).toBe("");
+    await editor.reset();
+    expect(editor.saved()).toHaveProperty("executable", WINDOWS_CMD_PATH);
+    expect(editor.field().value).toBe(WINDOWS_CMD_PATH);
+    editor.modal.onClose();
+  });
+
+  it.each([
+    [
+      "a Bash profile under a list id",
+      (): Settings.Profile => Settings.Profile.fromPreset("bashIntegrated"),
+      UUID,
+      "darwin",
+      "/bin/bash",
+    ],
+    [
+      "win32ExternalDefault",
+      (): Settings.Profile => PROFILE_PRESETS.win32ExternalDefault,
+      "win32ExternalDefault",
+      "win32",
+      WINDOWS_CMD_PATH,
+    ],
+  ] as const)(
+    "restores the default of %s after the cleared profile is saved and reopened",
+    async (_label, profile, id, current, expected) => {
+      platform.current = current;
+      const first = await openEditor(profile(), id);
+      await first.type("");
+      const cleared = first.saved();
+      expect(cleared).toHaveProperty("executable", "");
+      first.modal.onClose();
+
+      const stored = Settings.Profile.fix(JSON.parse(JSON.stringify(cleared)));
+      expect(stored.valid).toBe(true);
+      const second = await openEditor(stored.value, id);
+      expect(second.field().value).toBe("");
+      await second.reset();
+      expect(second.saved()).toHaveProperty("executable", expected);
+      second.modal.onClose();
+    },
+  );
+
+  // This device is Windows in both cases; the profile's target decides.
+  it.each([
+    ["a Windows Bash profile", { win32: true }, "bash"],
+    ["a Unix Bash profile", { darwin: true, linux: true }, "/bin/bash"],
+  ] as const)(
+    "resets %s on Windows to %s",
+    async (_label, platforms, expected) => {
+      platform.current = "win32";
+      const editor = await openEditor(
+        {
+          ...PROFILE_PRESETS.bashIntegrated,
+          executable: "",
+          platforms,
+          preset: "bashIntegrated",
+        },
+        UUID,
+      );
+      await editor.reset();
+      expect(editor.saved()).toHaveProperty("executable", expected);
+      editor.modal.onClose();
+    },
+  );
+
+  it("changes only the executable", async () => {
+    platform.current = "darwin";
+    const input = {
+        ...PROFILE_PRESETS.bashIntegrated,
+        args: ["-l", "-i"],
+        environment: [["TERM", "xterm-256color"]],
+        executable: "fish",
+        name: "My shell",
+        platforms: { darwin: true, linux: true },
+        preset: "bashIntegrated",
+        pythonExecutable: "python3.12",
+        win32Backend: "legacy",
+      } satisfies Settings.Profile,
+      editor = await openEditor(input, UUID);
+    await editor.reset();
+    expect(editor.saved()).toEqual({ ...input, executable: "/bin/bash" });
+    editor.modal.onClose();
+  });
+
+  it("keeps today's empty default for a profile nothing identifies", async () => {
+    platform.current = "darwin";
+    const editor = await openEditor({
+      ...Settings.Profile.DEFAULTS.integrated,
+      executable: "fish",
+    });
+    await editor.reset();
+    expect(editor.saved()).toHaveProperty("executable", "");
+    editor.modal.onClose();
+  });
+
+  it("keeps a typed bash on a Windows Bash profile", async () => {
+    // The profile targets Windows; this device does not need to.
+    platform.current = "darwin";
+    const editor = await openEditor(
+      {
+        ...PROFILE_PRESETS.bashIntegrated,
+        platforms: { win32: true },
+        preset: "bashIntegrated",
+      },
+      UUID,
+    );
+    await editor.type("bash");
+    const saved = editor.saved();
+    expect(saved).toHaveProperty("executable", "bash");
+    expect(Settings.Profile.fix(saved).value).toHaveProperty(
+      "executable",
+      "bash",
+    );
+    editor.modal.onClose();
+  });
+
+  it("stores the preset when one is chosen in the editor", async () => {
+    platform.current = "darwin";
+    const choices = new Map<Setting, (value: string) => unknown>();
+    // As Obsidian's: setting the value is not a choice of the user's and
+    // calls nothing. The shared mock's would, and the editor would loop. The
+    // type dropdown hides options through its select element.
+    vi.spyOn(Setting.prototype, "addDropdown").mockImplementation(function (
+      this: Setting,
+      configure,
+    ) {
+      const dropdown = Object.assign(new DropdownComponent(this.settingEl), {
+        selectEl: document.createElement("select"),
+      });
+      vi.spyOn(dropdown, "onChange").mockImplementation((callback) => {
+        choices.set(this, callback);
+        return dropdown;
+      });
+      configure(dropdown);
+      return this;
+    });
+    const rows = capturePythonRows(),
+      saved = vi.fn<(profile: Settings.Profile) => void>(),
+      modal = new PythonProfileModal(
+        await pythonSettingsContext(),
+        Settings.Profile.DEFAULTS.integrated,
+        saved,
+      );
+    modal.open();
+    const choose = control(
+      choices.get(control(rows.get("components.profile.preset"), "preset row")),
+      "preset dropdown",
+    );
+    await choose(
+      PROFILE_PRESET_ORDERED_KEYS.indexOf("bashIntegrated").toString(),
+    );
+    expect(saved.mock.lastCall?.[0]).toEqual({
+      ...PROFILE_PRESETS.bashIntegrated,
+      preset: "bashIntegrated",
+    });
+
+    // A command typed afterwards keeps the preset, so reset returns to it.
+    const executable = control(
+      rows.get("components.profile.integrated.executable"),
+      "executable row",
+    );
+    typePythonValue(executable.texts[0], "fish");
+    await vi.waitFor(() => {
+      expect(saved.mock.lastCall?.[0]).toHaveProperty("executable", "fish");
+    });
+    control(
+      executable.extraButtons[0],
+      "executable reset",
+    ).extraSettingsEl.click();
+    await vi.waitFor(() => {
+      expect(saved.mock.lastCall?.[0]).toEqual({
+        ...PROFILE_PRESETS.bashIntegrated,
+        preset: "bashIntegrated",
+      });
+    });
+    modal.close();
+  });
+
+  it("offers presets that remember their key in the profile list", async () => {
+    const rows = capturePythonRows(),
+      opened: FuzzySuggestModal<unknown>[] = [],
+      callback = vi.fn<(data: ProfileListModal.Data) => void>();
+    vi.spyOn(FuzzySuggestModal.prototype, "open").mockImplementation(function (
+      this: FuzzySuggestModal<unknown>,
+    ) {
+      opened.push(this);
+    });
+    const list = new ProfileListModal(
+      await pythonSettingsContext(),
+      { defaultProfile: null, entries: [] },
+      { callback, keygen: () => "new-id" },
+    );
+    list.open();
+    control(
+      rows
+        .get("")
+        ?.buttons.find(({ buttonEl }) =>
+          ["components.list.append", "components.list.prepend"].includes(
+            buttonEl.title,
+          ),
+        ),
+      "add button",
+    ).buttonEl.click();
+    const suggest = control(opened[0], "preset chooser"),
+      items = suggest.getItems().filter(isPresetItem);
+    expect(items.map(({ name }) => name)).toEqual(
+      PROFILE_PRESET_ORDERED_KEYS.map((key) => `profile-presets.${key}`),
+    );
+    for (const [index, key] of PROFILE_PRESET_ORDERED_KEYS.entries()) {
+      const preset: Settings.Profile = PROFILE_PRESETS[key];
+      expect(items[index]?.value).toEqual(
+        preset.type === "external" || preset.type === "integrated"
+          ? { ...preset, preset: key }
+          : preset,
+      );
+    }
+
+    suggest.onChooseItem(
+      control(
+        items[PROFILE_PRESET_ORDERED_KEYS.indexOf("bashIntegrated")],
+        "Bash preset",
+      ),
+      new MouseEvent("click"),
+    );
+    await vi.waitFor(() => {
+      expect(callback).toHaveBeenCalled();
+    });
+    expect(callback.mock.lastCall?.[0].entries).toEqual([
+      [
+        "new-id",
+        { ...PROFILE_PRESETS.bashIntegrated, preset: "bashIntegrated" },
+      ],
+    ]);
+    list.close();
+  });
+
+  it("restores cmd for a cleared built-in profile edited from the profile list", async () => {
+    const rows = capturePythonRows(),
+      callback = vi.fn<(data: ProfileListModal.Data) => void>(),
+      list = new ProfileListModal(
+        await pythonSettingsContext(),
+        {
+          defaultProfile: null,
+          entries: [
+            [
+              "win32ExternalDefault",
+              { ...PROFILE_PRESETS.win32ExternalDefault, executable: "" },
+            ],
+          ],
+        },
+        { callback },
+      );
+    list.open();
+    control(
+      rows
+        .get("components.profile-list.namer-")
+        ?.buttons.find(
+          ({ buttonEl }) => buttonEl.title === "components.profile-list.edit",
+        ),
+      "edit button",
+    ).buttonEl.click();
+    control(
+      rows.get("components.profile.external.executable")?.extraButtons[0],
+      "executable reset",
+    ).extraSettingsEl.click();
+    await vi.waitFor(() => {
+      expect(callback).toHaveBeenCalled();
+    });
+    expect(callback.mock.lastCall?.[0].entries).toEqual([
+      ["win32ExternalDefault", PROFILE_PRESETS.win32ExternalDefault],
+    ]);
+    list.close();
+  });
+});
+
+function isPresetItem(item: unknown): item is {
+  readonly name: string;
+  readonly value: Settings.Profile;
+} {
+  return (
+    typeof item === "object" &&
+    item !== null &&
+    "name" in item &&
+    typeof item.name === "string" &&
+    "value" in item &&
+    typeof item.value === "object"
+  );
+}
 
 describe("profile Python automatic checks", () => {
   beforeEach(() => {

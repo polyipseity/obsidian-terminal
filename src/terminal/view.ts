@@ -438,6 +438,12 @@ class RenameTerminalModal extends Modal {
 export class EditTerminalModal extends DialogModal {
   protected readonly state;
   #profile: string | null = null;
+  /**
+   * The id the profile editor gets: the profile the dialog's profile came
+   * from. Unlike `state.profileSourceId`, an edit saved in the editor keeps
+   * it, so the executable reset still finds a built-in profile's preset.
+   */
+  #editSourceId: string | null;
   readonly #confirm;
   #confirming = false;
 
@@ -453,6 +459,7 @@ export class EditTerminalModal extends DialogModal {
       title: () => i18n.t("components.terminal.edit-modal.title"),
     });
     this.state = cloneAsWritable(protostate);
+    this.#editSourceId = protostate.profileSourceId;
     this.#confirm = confirm;
   }
 
@@ -542,11 +549,13 @@ export class EditTerminalModal extends DialogModal {
                 if (!profile0) {
                   this.#profile = null;
                   this.state.profileSourceId = null;
+                  this.#editSourceId = null;
                   return;
                 }
                 this.#profile = value;
                 this.state.profile = cloneAsWritable(profile0);
                 this.state.profileSourceId = value;
+                this.#editSourceId = value;
               },
               () => {
                 this.postMutate();
@@ -592,12 +601,18 @@ export class EditTerminalModal extends DialogModal {
               )
               .setTooltip(i18n.t("components.terminal.edit-modal.profile-edit"))
               .onClick(() => {
-                new ProfileModal(context, state.profile, (profile0) => {
-                  this.#profile = null;
-                  state.profile = profile0;
-                  state.profileSourceId = null;
-                  this.postMutate();
-                }).open();
+                new ProfileModal(
+                  context,
+                  state.profile,
+                  (profile0) => {
+                    this.#profile = null;
+                    state.profile = profile0;
+                    state.profileSourceId = null;
+                    this.postMutate();
+                  },
+                  undefined,
+                  this.#editSourceId,
+                ).open();
               }),
           )
           .addExtraButton(
@@ -608,6 +623,7 @@ export class EditTerminalModal extends DialogModal {
                 this.#profile = null;
                 state.profile = cloneAsWritable(protostate.profile);
                 state.profileSourceId = protostate.profileSourceId;
+                this.#editSourceId = protostate.profileSourceId;
               },
               () => {
                 this.postMutate();

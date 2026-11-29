@@ -27,9 +27,11 @@ import {
   App,
   ButtonComponent,
   DropdownComponent,
+  ExtraButtonComponent,
   Menu,
   Modal,
   Setting,
+  TextComponent,
   View,
   WorkspaceLeaf,
   getIcon as registeredIcon,
@@ -43,7 +45,10 @@ import { tick as svelteTick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { PluginLocales } from "../../../assets/locales.js";
 import type { TerminalPlugin } from "../../../src/main.js";
-import { TERMINAL_CONPTY_HOST_EXIT_WAIT } from "../../../src/magic.js";
+import {
+  TERMINAL_CONPTY_HOST_EXIT_WAIT,
+  WINDOWS_CMD_PATH,
+} from "../../../src/magic.js";
 import { ensureProgramIcon, tabIconId } from "../../../src/icons.js";
 import { Settings } from "../../../src/settings-data.js";
 import { ProgramStatusAddon } from "../../../src/terminal/emulator-addons.js";
@@ -6387,6 +6392,197 @@ describe("EditTerminalModal profile dropdown", () => {
         .map(([id]) => id)
         .filter((id) => Object.hasOwn(profiles, id)),
     ).toEqual(["third", "10", "first", "2", "second"]);
+  });
+});
+
+describe("EditTerminalModal profile editor id", () => {
+  const SOURCE = "win32ExternalDefault",
+    OTHER = "linuxExternalDefault",
+    // The terminal's own copy of the source profile, its executable cleared.
+    protostate = {
+      ...TerminalView.State.DEFAULT,
+      profile: { ...PROFILE_PRESETS.win32ExternalDefault, executable: "" },
+      profileSourceId: SOURCE,
+    } satisfies TerminalView.State;
+
+  /** A row that hands out its controls and its fields' change callbacks. */
+  class EditRow extends Setting {
+    public override readonly settingEl = document.createElement("div");
+    public override readonly nameEl = document.createElement("div");
+    public override readonly descEl = document.createElement("div");
+    public readonly buttons: ButtonComponent[] = [];
+    public readonly extraButtons: ExtraButtonComponent[] = [];
+    public readonly changes: ((value: string) => unknown)[] = [];
+
+    public override setName(name: string | DocumentFragment): this {
+      this.nameEl.replaceChildren(name);
+      return this;
+    }
+
+    public override setDesc(description: string | DocumentFragment): this {
+      this.descEl.replaceChildren(description);
+      return this;
+    }
+
+    // The shared mock keeps click handlers private; its button element is
+    // pressed here, as the real control's is.
+    public override addButton(
+      configure: (button: ButtonComponent) => unknown,
+    ): this {
+      const button = Object.assign(new ButtonComponent(this.settingEl), {
+        buttonEl: document.createElement("button"),
+      });
+      vi.spyOn(button, "onClick").mockImplementation((callback) => {
+        button.buttonEl.onclick = callback;
+        return button;
+      });
+      this.buttons.push(button);
+      configure(button);
+      return this;
+    }
+
+    public override addExtraButton(
+      configure: (button: ExtraButtonComponent) => unknown,
+    ): this {
+      const button = new ExtraButtonComponent(this.settingEl);
+      this.extraButtons.push(button);
+      configure(button);
+      return this;
+    }
+
+    // As Obsidian's fields: setting a value is not a change of the user's.
+    public override addText(configure: (text: TextComponent) => unknown): this {
+      const text = new TextComponent(this.settingEl);
+      vi.spyOn(text, "onChange").mockImplementation((callback) => {
+        this.changes.push(callback);
+        return text;
+      });
+      configure(text);
+      return this;
+    }
+
+    public override addDropdown(
+      configure: (dropdown: DropdownComponent) => unknown,
+    ): this {
+      const dropdown = Object.assign(new DropdownComponent(this.settingEl), {
+        selectEl: document.createElement("select"),
+      });
+      vi.spyOn(dropdown, "onChange").mockImplementation((callback) => {
+        this.changes.push(callback);
+        return dropdown;
+      });
+      configure(dropdown);
+      return this;
+    }
+  }
+
+  /** The dialog on `protostate`, with the profile editor it opens. */
+  function openDialog() {
+    const { context } = makeTerminalContext({
+      profiles: {
+        [OTHER]: PROFILE_PRESETS.linuxExternalDefault,
+        [SOURCE]: PROFILE_PRESETS.win32ExternalDefault,
+      },
+    });
+    Object.assign(context, { localSettings: { value: { profileOrder: [] } } });
+    // The latest row of each name; a profile editor opened again replaces
+    // the rows of the one before.
+    const rows = new Map<string, EditRow>();
+    vi.spyOn(library.UpdatableUI.prototype, "newSetting").mockImplementation(
+      function (this: library.UpdatableUI, element, configure) {
+        const row = new EditRow(element);
+        configure(row);
+        rows.set(row.nameEl.textContent, row);
+        return this;
+      },
+    );
+    const confirm = vi.fn<(state: TerminalView.State) => void>(),
+      modal = new EditTerminalModal(context, protostate, confirm);
+    // The mock modal has no key scope; the dialog registers Enter there.
+    Object.assign(modal, { scope: { register: vi.fn(), unregister: vi.fn() } });
+    modal.open();
+    const row = (name: string): EditRow => {
+        const found = rows.get(name);
+        if (!found) throw new Error(`Row missing: ${name}`);
+        return found;
+      },
+      control = <T>(value: T | undefined, what: string): T => {
+        if (value === void 0) throw new Error(`Missing: ${what}`);
+        return value;
+      },
+      profileRow = (): EditRow => row("components.terminal.edit-modal.profile"),
+      executableRow = (): EditRow =>
+        row("components.profile.external.executable");
+    return {
+      /** Picks a profile in the dialog's dropdown. */
+      async pick(id: string): Promise<void> {
+        await control(profileRow().changes[0], "profile dropdown")(id);
+      },
+      /** Presses the dialog's profile reset button. */
+      async resetProfile(): Promise<void> {
+        control(
+          profileRow().extraButtons[0],
+          "profile reset",
+        ).extraSettingsEl.click();
+        await microtasks();
+      },
+      /** Opens the profile editor and types an executable, which saves. */
+      async editAndSave(executable: string): Promise<void> {
+        control(profileRow().buttons[0], "profile edit").buttonEl.click();
+        await control(
+          executableRow().changes[0],
+          "executable field",
+        )(executable);
+      },
+      /** Opens the profile editor and presses its executable reset. */
+      async editAndResetExecutable(): Promise<void> {
+        control(profileRow().buttons[0], "profile edit").buttonEl.click();
+        control(
+          executableRow().extraButtons[0],
+          "executable reset",
+        ).extraSettingsEl.click();
+        await microtasks();
+      },
+      /** The executable of the profile the dialog confirms. */
+      async confirmedExecutable(): Promise<unknown> {
+        await modal["confirm"](vi.fn());
+        const profile = confirm.mock.lastCall?.[0].profile;
+        return profile && "executable" in profile ? profile.executable : null;
+      },
+    };
+  }
+
+  it("passes the terminal's source profile id to the profile editor", async () => {
+    const dialog = openDialog();
+    await dialog.editAndResetExecutable();
+    expect(await dialog.confirmedExecutable()).toBe(WINDOWS_CMD_PATH);
+  });
+
+  it("passes the source id again after an edit is saved, so a cleared win32ExternalDefault resets to cmd", async () => {
+    const dialog = openDialog();
+    await dialog.editAndSave("wt");
+    await dialog.editAndSave("");
+    await dialog.editAndResetExecutable();
+    expect(await dialog.confirmedExecutable()).toBe(WINDOWS_CMD_PATH);
+  });
+
+  it("passes the id of a profile picked in the dropdown, also after an edit is saved", async () => {
+    const dialog = openDialog();
+    await dialog.pick(OTHER);
+    await dialog.editAndSave("");
+    await dialog.editAndResetExecutable();
+    expect(await dialog.confirmedExecutable()).toBe(
+      PROFILE_PRESETS.linuxExternalDefault.executable,
+    );
+  });
+
+  it("passes the starting id again after the profile reset button, also after an edit is saved", async () => {
+    const dialog = openDialog();
+    await dialog.pick(OTHER);
+    await dialog.resetProfile();
+    await dialog.editAndSave("wt");
+    await dialog.editAndResetExecutable();
+    expect(await dialog.confirmedExecutable()).toBe(WINDOWS_CMD_PATH);
   });
 });
 

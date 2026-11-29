@@ -42,7 +42,6 @@ import {
 import { applyEnv } from "./terminal/environment.js";
 import {
   DEFAULT_TERMINAL_OPTIONS,
-  PROFILE_PRESETS,
   PROFILE_PRESET_ORDERED_KEYS,
 } from "./terminal/profile-presets.js";
 import { PROFILE_PROPERTIES } from "./terminal/profile-properties.js";
@@ -426,9 +425,14 @@ export class ProfileModal extends Modal {
   protected readonly data;
   readonly #callback;
   readonly #presets;
+  readonly #id;
   #preset = NaN;
   #setupTypedUI = noop;
 
+  /**
+   * @param id the id the profile is stored under, if any; the executable
+   *   reset finds a built-in profile's preset by it
+   */
   public constructor(
     protected readonly context: TerminalPlugin,
     data: Settings.Profile,
@@ -440,13 +444,17 @@ export class ProfileModal extends Modal {
       get name(): string {
         return context.language.value.t(`profile-presets.${key}`);
       },
-      value: PROFILE_PRESETS[key],
+      get value(): Settings.Profile {
+        return Settings.Profile.fromPreset(key);
+      },
     })),
+    id: string | null = null,
   ) {
     super(context.app);
     this.data = cloneAsWritable(data);
     this.#callback = callback;
     this.#presets = presets;
+    this.#id = id;
   }
 
   public override onOpen(): void {
@@ -862,8 +870,11 @@ export class ProfileModal extends Modal {
                 ),
                 i18n.t("components.profile.reset"),
                 () => {
-                  profile.executable =
-                    Settings.Profile.DEFAULTS[profile.type].executable;
+                  profile.executable = Settings.Profile.defaultExecutable(
+                    profile,
+                    this.#id,
+                    Platform.CURRENT,
+                  );
                 },
                 async () => this.postMutate(),
               ),
@@ -1671,13 +1682,19 @@ export class ProfileListModal extends ListModal<
             return;
           }
           button.onClick(() => {
-            new ProfileModal(context, refs.getter(), async (value) => {
-              await refs.setter(async (item) => {
-                clearProperties(item);
-                Object.assign(item, value);
-                await this.postMutate();
-              });
-            }).open();
+            new ProfileModal(
+              context,
+              refs.getter(),
+              async (value) => {
+                await refs.setter(async (item) => {
+                  clearProperties(item);
+                  Object.assign(item, value);
+                  await this.postMutate();
+                });
+              },
+              undefined,
+              entryKeys.get(refs.getter()) ?? null,
+            ).open();
           });
         });
       },
@@ -1741,7 +1758,7 @@ export class ProfileListModal extends ListModal<
               return context.language.value.t(`profile-presets.${key}`);
             },
             get value(): DeepWritable<Settings.Profile> {
-              return cloneAsWritable(PROFILE_PRESETS[key]);
+              return Settings.Profile.fromPreset(key);
             },
           })),
         title:

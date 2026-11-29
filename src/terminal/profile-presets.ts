@@ -422,6 +422,10 @@ export type ProfilePresetKeys = readonly [
 ];
 export const PROFILE_PRESET_KEYS =
   typedKeys<ProfilePresetKeys>()(PROFILE_PRESETS);
+/** Executables of presets made for Unix when the profile targets Windows: names on PATH. */
+export const PROFILE_PRESET_WIN32_EXECUTABLES: Readonly<
+  Partial<Record<ProfilePresetKeys[number], string>>
+> = deepFreeze({ bashIntegrated: "bash" });
 export const PROFILE_PRESET_ORDERED_KEYS = deepFreeze(
   PROFILE_PRESET_KEYS.reduce<ProfilePresetKeys[number][]>((prev, cur) => {
     if (cur === "empty") {
