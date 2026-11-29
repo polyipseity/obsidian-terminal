@@ -9,7 +9,8 @@
  * - Shift+Enter ESC+CR injection via default keymapping (not hardcoded)
  * - Guard conditions (disposed, platform, setting, modifier combos)
  * - Win32 input mode (DECSET 9001): KEY_EVENT_RECORD encoding, dead-key
- *   composition deferred to the browser, layout-aware virtual keys
+ *   composition deferred to the browser, layout-aware virtual keys, and no
+ *   key-up record for a key whose key-down record was not sent
  * - VaultFileLinksAddon: which printed paths are links, and how a click opens
  *   the file in the leaf the view picks
  * - SynchronizedOutputScrollAddon: scroll position preservation across DEC 2026
@@ -318,6 +319,7 @@ describe("CustomKeyEventHandlerAddon", () => {
   it("encodes keyup while Win32 input mode is active", () => {
     setupWin32InputMode();
     triggerCsi("?", "h", [9001]);
+    handler(fakeKeyEvent({ code: "KeyA", key: "a", keyCode: 65 }));
 
     expect(
       handler(
@@ -328,7 +330,231 @@ describe("CustomKeyEventHandlerAddon", () => {
         }),
       ),
     ).toBe(false);
-    expect(inputSpy).toHaveBeenCalledWith("\x1b[65;30;97;0;0;1_", true);
+    expect(inputSpy.mock.calls).toEqual([
+      ["\x1b[65;30;97;1;0;1_", true],
+      ["\x1b[65;30;97;0;0;1_", true],
+    ]);
+  });
+
+  it("sends no keyup for a key whose keydown was not sent", () => {
+    // Alt+K bound to an Obsidian command: Obsidian takes K's keydown, but its
+    // keyup and Alt's still reach the terminal.
+    setupWin32InputMode();
+    triggerCsi("?", "h", [9001]);
+    const alt = { altKey: true, code: "AltLeft", key: "Alt", keyCode: 18 };
+    dispatch(alt);
+
+    expect(
+      dispatch({
+        altKey: true,
+        code: "KeyK",
+        key: "k",
+        keyCode: 75,
+        type: "keyup",
+      }),
+    ).toEqual({ cancelled: true, result: false });
+    dispatch({ ...alt, altKey: false, type: "keyup" });
+    expect(inputSpy.mock.calls).toEqual([
+      ["\x1b[18;56;0;1;2;1_", false],
+      ["\x1b[18;56;0;0;0;1_", false],
+    ]);
+  });
+
+  it("sends no keyup for an Alt that went down elsewhere", () => {
+    // Alt+Tab back into a focused terminal: only Alt's keyup arrives.
+    setupWin32InputMode();
+    triggerCsi("?", "h", [9001]);
+
+    expect(
+      dispatch({ code: "AltLeft", key: "Alt", keyCode: 18, type: "keyup" }),
+    ).toEqual({ cancelled: true, result: false });
+    expect(inputSpy).not.toHaveBeenCalled();
+  });
+
+  it("sends one keyup after a repeated keydown, and no second one", () => {
+    setupWin32InputMode();
+    triggerCsi("?", "h", [9001]);
+    const a = { code: "KeyA", key: "a", keyCode: 65 };
+    dispatch(a);
+    dispatch({ ...a, repeat: true });
+    dispatch({ ...a, type: "keyup" });
+    dispatch({ ...a, type: "keyup" });
+
+    expect(inputSpy.mock.calls).toEqual([
+      ["\x1b[65;30;97;1;0;1_", true],
+      ["\x1b[65;30;97;1;0;1_", true],
+      ["\x1b[65;30;97;0;0;1_", true],
+    ]);
+  });
+
+  it("sends no keyup for a key that went down before the mode began", () => {
+    setupWin32InputMode();
+    const a = { code: "KeyA", key: "a", keyCode: 65 };
+    expect(dispatch(a)).toEqual({ cancelled: false, result: true });
+    triggerCsi("?", "h", [9001]);
+
+    expect(dispatch({ ...a, type: "keyup" })).toEqual({
+      cancelled: true,
+      result: false,
+    });
+    expect(inputSpy).not.toHaveBeenCalled();
+  });
+
+  it("sends the keyup of a key held through DECRST and DECSET 9001", () => {
+    // OpenConsole passes a client's `DECRST 9001` through and sets the mode
+    // again right after it, often while Enter, q or Ctrl+C is still held.
+    setupWin32InputMode();
+    triggerCsi("?", "h", [9001]);
+    const a = { code: "KeyA", key: "a", keyCode: 65 };
+    dispatch(a);
+    triggerCsi("?", "l", [9001]);
+    triggerCsi("?", "h", [9001]);
+    inputSpy.mockClear();
+
+    expect(dispatch({ ...a, type: "keyup" })).toEqual({
+      cancelled: true,
+      result: false,
+    });
+    expect(inputSpy).toHaveBeenCalledExactlyOnceWith(
+      "\x1b[65;30;97;0;0;1_",
+      true,
+    );
+  });
+
+  it("forgets a key released while the mode was off", () => {
+    setupWin32InputMode();
+    triggerCsi("?", "h", [9001]);
+    const a = { code: "KeyA", key: "a", keyCode: 65 };
+    dispatch(a);
+    inputSpy.mockClear();
+    triggerCsi("?", "l", [9001]);
+    expect(dispatch({ ...a, type: "keyup" })).toEqual({
+      cancelled: false,
+      result: true,
+    });
+    triggerCsi("?", "h", [9001]);
+
+    // A second keyup of the key finds no entry left behind.
+    expect(dispatch({ ...a, type: "keyup" })).toEqual({
+      cancelled: true,
+      result: false,
+    });
+    expect(inputSpy).not.toHaveBeenCalled();
+  });
+
+  it("forgets the sent keydowns when the addon is disposed", () => {
+    const addon = setupWin32InputMode();
+    triggerCsi("?", "h", [9001]);
+    const a = { code: "KeyA", key: "a", keyCode: 65 };
+    dispatch(a);
+    addon.dispose();
+    // Reactivate the same addon to verify disposal cleared its state.
+    const mock = createMockTerminal();
+    addon.activate(mock.terminal);
+    handler = mock.getHandler();
+    inputSpy = mock.inputSpy;
+    triggerCsi = mock.triggerCsi;
+    triggerCsi("?", "h", [9001]);
+
+    expect(dispatch({ ...a, type: "keyup" })).toEqual({
+      cancelled: true,
+      result: false,
+    });
+    expect(inputSpy).not.toHaveBeenCalled();
+  });
+
+  it("keeps the sent keydowns across a repeated DECSET 9001", () => {
+    setupWin32InputMode();
+    triggerCsi("?", "h", [9001]);
+    const a = { code: "KeyA", key: "a", keyCode: 65 };
+    dispatch(a);
+    triggerCsi("?", "h", [9001]);
+    inputSpy.mockClear();
+
+    dispatch({ ...a, type: "keyup" });
+    expect(inputSpy).toHaveBeenCalledExactlyOnceWith(
+      "\x1b[65;30;97;0;0;1_",
+      true,
+    );
+  });
+
+  it("ties a key-up to its key-down by `code`, not by virtual key", () => {
+    // NumLock changed while the key was held: the virtual key changed, the
+    // physical key did not.
+    setupWin32InputMode();
+    triggerCsi("?", "h", [9001]);
+    dispatch({ code: "Numpad1", key: "1", keyCode: 97 });
+    dispatch({ code: "Numpad1", key: "End", keyCode: 35, type: "keyup" });
+
+    expect(inputSpy.mock.calls).toEqual([
+      ["\x1b[97;79;49;1;0;1_", true],
+      ["\x1b[35;79;0;0;0;1_", true],
+    ]);
+  });
+
+  it("keeps keys without a `code` apart by their virtual key", () => {
+    // Synthetic input (`VK_PACKET`, on-screen keyboards) has no `code`.
+    setupWin32InputMode();
+    triggerCsi("?", "h", [9001]);
+    const a = { code: "", key: "a", keyCode: 65 },
+      b = { code: "", key: "b", keyCode: 66 };
+    dispatch(a);
+    dispatch(b);
+    dispatch({ ...a, type: "keyup" });
+    dispatch({ ...b, type: "keyup" });
+    expect(inputSpy.mock.calls).toEqual([
+      ["\x1b[65;0;97;1;0;1_", true],
+      ["\x1b[66;0;98;1;0;1_", true],
+      ["\x1b[65;0;97;0;0;1_", true],
+      ["\x1b[66;0;98;0;0;1_", true],
+    ]);
+    inputSpy.mockClear();
+
+    dispatch({ code: "", key: "c", keyCode: 67, type: "keyup" });
+    expect(inputSpy).not.toHaveBeenCalled();
+  });
+
+  it("sends both key-ups of AltGr", () => {
+    // Windows delivers AltGr as a Control keydown, then an AltGraph keydown,
+    // and releases Control first, while AltGr is still down.
+    setupWin32InputMode();
+    triggerCsi("?", "h", [9001]);
+    const control = {
+        code: "ControlLeft",
+        ctrlKey: true,
+        key: "Control",
+        keyCode: 17,
+      },
+      altGraph = {
+        altKey: true,
+        code: "AltRight",
+        ctrlKey: true,
+        getModifierState: vi.fn((modifier: string) => modifier === "AltGraph"),
+        key: "AltGraph",
+        keyCode: 18,
+      };
+    dispatch(control);
+    dispatch(altGraph);
+    dispatch({
+      ...control,
+      altKey: true,
+      getModifierState: altGraph.getModifierState,
+      type: "keyup",
+    });
+    dispatch({
+      ...altGraph,
+      altKey: false,
+      ctrlKey: false,
+      getModifierState: vi.fn().mockReturnValue(false),
+      type: "keyup",
+    });
+
+    expect(inputSpy.mock.calls).toEqual([
+      ["\x1b[17;29;0;1;8;1_", false],
+      ["\x1b[18;56;0;1;265;1_", false],
+      ["\x1b[17;29;0;0;9;1_", false],
+      ["\x1b[18;56;0;0;256;1_", false],
+    ]);
   });
 
   it.each([
@@ -481,6 +707,30 @@ describe("CustomKeyEventHandlerAddon", () => {
     expect(inputSpy).toHaveBeenCalledWith("\x1b[8;14;8;1;0;1_", true);
   });
 
+  it("sends the keyup of a key that a passthrough mapping let through", () => {
+    setupWin32InputMode(() => [
+      {
+        action: "passthrough",
+        actionArg: null,
+        alt: false,
+        ctrl: false,
+        key: "Backspace",
+        meta: false,
+        platform: null,
+        shift: false,
+      },
+    ]);
+    triggerCsi("?", "h", [9001]);
+    const backspace = { code: "Backspace", key: "Backspace", keyCode: 8 };
+    dispatch(backspace);
+    dispatch({ ...backspace, type: "keyup" });
+
+    expect(inputSpy.mock.calls).toEqual([
+      ["\x1b[8;14;8;1;0;1_", true],
+      ["\x1b[8;14;8;0;0;1_", true],
+    ]);
+  });
+
   // === Dead keys in Win32 input mode ===
   // Chromium on Windows composes dead keys itself: the composed character
   // arrives on the keypress of the key that follows the dead key.
@@ -505,7 +755,7 @@ describe("CustomKeyEventHandlerAddon", () => {
     expect(inputSpy).not.toHaveBeenCalled();
   });
 
-  it("encodes the dead key's keyup", () => {
+  it("sends no keyup for a dead key, whose keydown was left to the browser", () => {
     setupWin32InputMode();
     triggerCsi("?", "h", [9001]);
     dispatch(DEAD_QUOTE);
@@ -514,10 +764,7 @@ describe("CustomKeyEventHandlerAddon", () => {
       cancelled: true,
       result: false,
     });
-    expect(inputSpy).toHaveBeenCalledExactlyOnceWith(
-      "\x1b[222;40;0;0;0;1_",
-      true,
-    );
+    expect(inputSpy).not.toHaveBeenCalled();
   });
 
   it("defers the key combined with a dead key to its keypress", () => {
@@ -539,6 +786,65 @@ describe("CustomKeyEventHandlerAddon", () => {
       "\x1b[69;18;233;1;0;1_",
       true,
     );
+  });
+
+  it("sends the keyup of the key combined with a dead key", () => {
+    setupWin32InputMode();
+    triggerCsi("?", "h", [9001]);
+    dispatch(DEAD_QUOTE);
+    dispatch({ ...DEAD_QUOTE, type: "keyup" });
+    dispatch({ code: "KeyE", key: "e", keyCode: 69 });
+    dispatch({ code: "KeyE", key: "é", keyCode: 233, type: "keypress" });
+    dispatch({ code: "KeyE", key: "e", keyCode: 69, type: "keyup" });
+
+    expect(inputSpy.mock.calls).toEqual([
+      ["\x1b[69;18;233;1;0;1_", true],
+      ["\x1b[69;18;101;0;0;1_", true],
+    ]);
+  });
+
+  it("registers the deferred keydown, not the keypress, for the keyup", () => {
+    setupWin32InputMode();
+    triggerCsi("?", "h", [9001]);
+    dispatch(DEAD_QUOTE);
+    dispatch({ code: "KeyE", key: "e", keyCode: 69 });
+    // The keyup belongs to the deferred keydown, whatever the keypress says.
+    dispatch({ code: "", key: "é", keyCode: 233, type: "keypress" });
+    dispatch({ code: "KeyE", key: "e", keyCode: 69, type: "keyup" });
+
+    expect(inputSpy.mock.calls).toEqual([
+      ["\x1b[69;0;233;1;0;1_", true],
+      ["\x1b[69;18;101;0;0;1_", true],
+    ]);
+  });
+
+  it("sends the keyup of a doubled dead key", () => {
+    // The second keydown's keypress was its key-down record.
+    setupWin32InputMode();
+    triggerCsi("?", "h", [9001]);
+    dispatch(DEAD_QUOTE);
+    dispatch({ ...DEAD_QUOTE, type: "keyup" });
+    dispatch(DEAD_QUOTE);
+    dispatch({ code: "Quote", key: "'", keyCode: 39, type: "keypress" });
+    inputSpy.mockClear();
+
+    dispatch({ ...DEAD_QUOTE, type: "keyup" });
+    expect(inputSpy).toHaveBeenCalledExactlyOnceWith(
+      "\x1b[222;40;0;0;0;1_",
+      true,
+    );
+  });
+
+  it("sends no keyup for a combined key whose composed character never arrived", () => {
+    setupWin32InputMode();
+    triggerCsi("?", "h", [9001]);
+    dispatch(DEAD_QUOTE);
+    dispatch({ code: "KeyE", key: "e", keyCode: 69 });
+
+    expect(
+      dispatch({ code: "KeyE", key: "e", keyCode: 69, type: "keyup" }),
+    ).toEqual({ cancelled: true, result: false });
+    expect(inputSpy).not.toHaveBeenCalled();
   });
 
   it("keeps the layout's virtual key across composition", () => {
@@ -906,11 +1212,10 @@ describe("CustomKeyEventHandlerAddon", () => {
           cancelled: reset,
           result: false,
         });
-        // An interrupted digit still has no matching down record. A mode
-        // reset, however, must forget even the held-key suppression state.
-        expect(inputSpy.mock.calls).toEqual(
-          reset ? [["\x1b[96;82;48;0;0;1_", true]] : [],
-        );
+        // An interrupted digit has no down record, so it gets no up record.
+        // A mode reset must still forget the held-key suppression state: the
+        // keyup then reaches the encoder, which cancels it and sends nothing.
+        expect(inputSpy.mock.calls).toEqual([]);
         inputSpy.mockClear();
         dispatch(character);
         expect(inputSpy).not.toHaveBeenCalled();
@@ -963,6 +1268,27 @@ describe("CustomKeyEventHandlerAddon", () => {
         ["\x1b[96;82;48;0;2;1_", true],
         ["\x1b[18;56;0;0;0;1_", false],
       ]);
+    });
+
+    it("registers no key for the synthetic character pair", () => {
+      // The pair sends its own key-up; no keyup event belongs to it.
+      setupWin32InputMode();
+      triggerCsi("?", "h", [9001]);
+      dispatch(alt);
+      dispatch(digit);
+      dispatch({ ...digit, type: "keyup" });
+      dispatch({ ...alt, altKey: false, type: "keyup" });
+      dispatch(character);
+      expect(inputSpy).toHaveBeenLastCalledWith(
+        "\x1b[0;0;233;1;0;1_\x1b[0;0;233;0;0;1_",
+        true,
+      );
+      inputSpy.mockClear();
+
+      expect(
+        dispatch({ code: "", key: "Unidentified", keyCode: 0, type: "keyup" }),
+      ).toEqual({ cancelled: true, result: false });
+      expect(inputSpy).not.toHaveBeenCalled();
     });
   });
 
@@ -1165,13 +1491,12 @@ describe("CustomKeyEventHandlerAddon", () => {
     triggerCsi("?", "l", [9001]);
     triggerCsi("?", "h", [9001]);
 
+    // Cancelled, so the chord was forgotten; its keydown was never sent, so
+    // its keyup sends nothing.
     expect(
       dispatch({ code: "KeyV", key: "v", keyCode: 86, type: "keyup" }),
     ).toEqual({ cancelled: true, result: false });
-    expect(inputSpy).toHaveBeenCalledExactlyOnceWith(
-      "\x1b[86;47;118;0;0;1_",
-      true,
-    );
+    expect(inputSpy).not.toHaveBeenCalled();
   });
 
   it("passes through Option+Backspace to xterm when no mapping matches", () => {
@@ -1328,6 +1653,35 @@ describe("CustomKeyEventHandlerAddon", () => {
       // A key that no mapping takes is still encoded.
       expect(handler(fakeKeyEvent({ code: "KeyA", key: "a" }))).toBe(false);
       expect(inputSpy).toHaveBeenCalledOnce();
+    });
+
+    it("sends no Win32 keyup for the chord's key after its modifier was released", () => {
+      setupWin32InputMode(() => [sendCtrlF9]);
+      triggerCsi("?", "h", [9001]);
+      const control = {
+        code: "ControlLeft",
+        ctrlKey: true,
+        key: "Control",
+        keyCode: 17,
+      };
+      handler(fakeKeyEvent(control));
+      expect(
+        handler(
+          fakeKeyEvent({ code: "F9", ctrlKey: true, key: "F9", keyCode: 120 }),
+        ),
+      ).toBe(false);
+      handler(fakeKeyEvent({ ...control, ctrlKey: false, type: "keyup" }));
+      // Without Ctrl the keyup no longer matches the mapping.
+      expect(
+        handler(
+          fakeKeyEvent({ code: "F9", key: "F9", keyCode: 120, type: "keyup" }),
+        ),
+      ).toBe(false);
+
+      expect(inputSpy.mock.calls).toEqual([
+        ["\x1b[17;29;0;1;8;1_", false],
+        ["\x1b[17;29;0;0;0;1_", false],
+      ]);
     });
 
     it("loses to an earlier mapping of the same key", () => {

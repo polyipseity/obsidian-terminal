@@ -1938,7 +1938,9 @@ export namespace RightClickActionAddon {
  * the deferred keydown's virtual key, so it keeps the layout's identity. Two
  * more kinds of key stay unencoded and go to the browser: the keydown that
  * starts an IME composition (`isImeKeyEvent`) and the clipboard chords
- * (`isWin32ClipboardChord`).
+ * (`isWin32ClipboardChord`). A key-up record is sent only for a key whose
+ * key-down record was sent, tracked by physical key, so a keydown that
+ * Obsidian or a keymapping consumed sends neither.
  */
 export class CustomKeyEventHandlerAddon implements ITerminalAddon {
   readonly #disposer = new Functions({ async: false, settled: true });
@@ -1950,6 +1952,8 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
   #deadKey: "composing" | "none" | "pending" = "none";
   /** Virtual key of the deferred keydown, reused by its keypresses. */
   #deadKeyVirtualKey = 0;
+  /** Id of the deferred keydown, registered by its keypresses. */
+  #deadKeyId = "";
   /** Alt starts a candidate; numpad digits await the OS character, which may
    * arrive before or after Alt's keyup. Never derive it from the digits. */
   #altNumpad: "alt" | "composing" | "none" | "released" = "none";
@@ -1958,6 +1962,11 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
   readonly #altNumpadCodes = new Set<string>();
   /** `code`s of the clipboard chord keys whose keydown went to the browser. */
   readonly #clipboardChordCodes = new Set<string>();
+  /** Keys whose key-down record was sent and whose key-up was not yet: a
+   * key-up is sent only for these. By physical key, see `win32KeyId`. A
+   * key held through `DECRST 9001` and `DECSET 9001` keeps its entry; a
+   * keyup while the mode is off removes it. Only disposal clears it. */
+  readonly #win32SentKeyDowns = new Set<string>();
 
   public constructor(
     protected readonly currentPlatform: string,
@@ -1979,6 +1988,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
     this.#terminal = null;
     this.#win32InputMode = null;
     this.#resetWin32InputMode();
+    this.#win32SentKeyDowns.clear();
   }
 
   #handleEvent(event: KeyboardEvent): boolean {
@@ -1987,6 +1997,19 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
     // Guard: addon uninitialized or disposed
     if (!terminal) {
       return true;
+    }
+
+    // A key released while Win32 input mode is off has no key-up left to
+    // send once the mode is back. The id is the one `#encodeWin32` uses.
+    const win32InputMode = this.#win32InputMode;
+    if (
+      event.type === "keyup" &&
+      !this.#win32InputModeActive &&
+      win32InputMode
+    ) {
+      this.#win32SentKeyDowns.delete(
+        win32KeyId(event, win32InputMode.virtualKey(event)),
+      );
     }
 
     // Block during IME composition so the input method operates unimpeded.
@@ -2070,7 +2093,9 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
    * or encoded, and the keypress carrying the composed character becomes the
    * keydown record, with the deferred keydown's virtual key. Alt+Numpad also
    * leaves its keydowns to the browser, but replaces the digits with one
-   * synthetic character down/up pair once the OS supplies the character.
+   * synthetic character down/up pair once the OS supplies the character. A
+   * keyup is encoded only if its key's keydown record was sent; otherwise it
+   * is still cancelled, but sends nothing.
    */
   #encodeWin32(
     terminal: Terminal,
@@ -2110,6 +2135,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
         // This composition owns the character, not a previous dead key.
         this.#deadKey = "none";
         this.#deadKeyVirtualKey = 0;
+        this.#deadKeyId = "";
         event.stopPropagation();
         return false;
       } else {
@@ -2132,6 +2158,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
         // delivers the result on the keypress, whose `keyCode` is the
         // character, so the key's identity is kept here.
         this.#deadKeyVirtualKey = virtualKey;
+        this.#deadKeyId = win32KeyId(event, virtualKey);
         event.stopPropagation();
         return false;
       }
@@ -2172,10 +2199,18 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
             type,
           }
         : event;
-      terminal.input(
-        mode.encode(keyEvent, type === "keydown"),
-        !isAltRelease && !isWin32ModifierKeyOnlyEvent(event),
-      );
+      const keyId = win32KeyId(event, virtualKey);
+      if (type === "keydown") {
+        this.#win32SentKeyDowns.add(keyId);
+      }
+      // No key-up without its key-down: Obsidian, a keymapping or another
+      // element may have taken the keydown. The keyup is cancelled either way.
+      if (type === "keydown" || this.#win32SentKeyDowns.delete(keyId)) {
+        terminal.input(
+          mode.encode(keyEvent, type === "keydown"),
+          !isAltRelease && !isWin32ModifierKeyOnlyEvent(event),
+        );
+      }
     } else if (
       type === "keypress" &&
       (this.#altNumpad === "composing" || this.#altNumpad === "released") &&
@@ -2202,7 +2237,9 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
       );
     } else if (type === "keypress" && this.#deadKey !== "none") {
       // Only a deferred keydown still produces keypresses, one per composed
-      // character (`'` then `q` yields two on US-International).
+      // character (`'` then `q` yields two on US-International). The record
+      // stands for the deferred keydown, so that key's keyup balances it.
+      this.#win32SentKeyDowns.add(this.#deadKeyId);
       terminal.input(mode.encode(event, true, this.#deadKeyVirtualKey), true);
     }
     // A cancelled keydown produces no keypress, and a cancelled keypress
@@ -2253,6 +2290,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
     this.#win32InputModeActive = false;
     this.#deadKey = "none";
     this.#deadKeyVirtualKey = 0;
+    this.#deadKeyId = "";
     this.#clipboardChordCodes.clear();
     this.#altNumpad = "none";
     this.#altNumpadCodes.clear();
@@ -2405,6 +2443,17 @@ function isWin32ComposableKeyEvent(event: KeyboardEvent): boolean {
   return (
     event.key.length === 1 && !event.ctrlKey && !event.altKey && !event.metaKey
   );
+}
+
+/**
+ * The physical key, which ties a key-up to its key-down. The virtual key can
+ * differ between the two (NumLock or Shift on the numpad, a layout switch).
+ * Keys without a `code` fall back to the virtual key: two such keys with the
+ * same virtual key held at once share one entry, so the second key-up is not
+ * sent. No `code` starts with `#`, so the two never collide.
+ */
+function win32KeyId(event: KeyboardEvent, virtualKey: number): string {
+  return event.code || `#${String(virtualKey)}`;
 }
 
 /** Keep modifier-only records from changing xterm's user-input state. */
