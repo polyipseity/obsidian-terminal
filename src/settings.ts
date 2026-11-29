@@ -74,11 +74,12 @@ export class SettingTab extends AdvancedSettingTab<Settings> {
 
   /**
    * Obsidian fits a dropdown to its text when its value is set, and once more
-   * when the dropdown first shows in a page. The rows here are built once and
-   * reused, so in a later Settings window only `display()` measures, and that
-   * can run before the window's `app.css` applies: the box stays too narrow.
-   * Obsidian runs `onNodeInserted` on an animation that `app.css` defines, so
-   * the styles have applied by then, and one more update measures again.
+   * when the dropdown first shows in a page with Obsidian's styles applied.
+   * The rows here are built once and reused, so in a later Settings window
+   * only `display()` measures, and that can run before the window's `app.css`
+   * applies: the box stays too narrow. Obsidian runs `onNodeInserted` on an
+   * animation that `app.css` defines, so the styles have applied by then, and
+   * one more update measures again.
    */
   #redrawWhenStyled(): void {
     this.#cancelStyledRedraw?.();

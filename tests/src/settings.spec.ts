@@ -3078,6 +3078,17 @@ describe("program status row", () => {
     expect(cancel).toHaveBeenCalledTimes(2);
   });
 
+  it("stops waiting for the styles when the tab is unloaded", async () => {
+    const { tab } = await drawSettingsTab(),
+      { cancel } = captureStyled(tab);
+    try {
+      tab.display();
+    } finally {
+      tab.dispose();
+    }
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
   it("draws no icon, no tile, no preview strip, no icon set, size or motion picker and no experimental intro", async () => {
     const { row, rows, tab } = await drawSettingsTab(),
       { containerEl } = tab;
