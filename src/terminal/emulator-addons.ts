@@ -2432,9 +2432,10 @@ function isWin32ComposableKeyEvent(event: KeyboardEvent): boolean {
 
 /**
  * The physical key, which ties a key-up to its key-down. The virtual key can
- * differ between the two (NumLock or Shift on the numpad, a layout switch),
- * so it is the fallback only for keys without a `code`, such as synthetic
- * `VK_PACKET` input. No `code` starts with `#`, so the two never collide.
+ * differ between the two (NumLock or Shift on the numpad, a layout switch).
+ * Keys without a `code` fall back to the virtual key: two such keys with the
+ * same virtual key held at once share one entry, so the second key-up is not
+ * sent. No `code` starts with `#`, so the two never collide.
  */
 function win32KeyId(event: KeyboardEvent, virtualKey: number): string {
   return event.code || `#${String(virtualKey)}`;

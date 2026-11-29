@@ -418,6 +418,35 @@ describe("CustomKeyEventHandlerAddon", () => {
     },
   );
 
+  it("keeps the sent keydowns across a repeated DECSET 9001", () => {
+    setupWin32InputMode();
+    triggerCsi("?", "h", [9001]);
+    const a = { code: "KeyA", key: "a", keyCode: 65 };
+    dispatch(a);
+    triggerCsi("?", "h", [9001]);
+    inputSpy.mockClear();
+
+    dispatch({ ...a, type: "keyup" });
+    expect(inputSpy).toHaveBeenCalledExactlyOnceWith(
+      "\x1b[65;30;97;0;0;1_",
+      true,
+    );
+  });
+
+  it("ties a key-up to its key-down by `code`, not by virtual key", () => {
+    // NumLock changed while the key was held: the virtual key changed, the
+    // physical key did not.
+    setupWin32InputMode();
+    triggerCsi("?", "h", [9001]);
+    dispatch({ code: "Numpad1", key: "1", keyCode: 97 });
+    dispatch({ code: "Numpad1", key: "End", keyCode: 35, type: "keyup" });
+
+    expect(inputSpy.mock.calls).toEqual([
+      ["\x1b[97;79;49;1;0;1_", true],
+      ["\x1b[35;79;0;0;0;1_", true],
+    ]);
+  });
+
   it("keeps keys without a `code` apart by their virtual key", () => {
     // Synthetic input (`VK_PACKET`, on-screen keyboards) has no `code`.
     setupWin32InputMode();
@@ -441,7 +470,8 @@ describe("CustomKeyEventHandlerAddon", () => {
   });
 
   it("sends both key-ups of AltGr", () => {
-    // Windows delivers AltGr as a Control keydown, then an AltGraph keydown.
+    // Windows delivers AltGr as a Control keydown, then an AltGraph keydown,
+    // and releases Control first, while AltGr is still down.
     setupWin32InputMode();
     triggerCsi("?", "h", [9001]);
     const control = {
@@ -461,18 +491,24 @@ describe("CustomKeyEventHandlerAddon", () => {
     dispatch(control);
     dispatch(altGraph);
     dispatch({
+      ...control,
+      altKey: true,
+      getModifierState: altGraph.getModifierState,
+      type: "keyup",
+    });
+    dispatch({
       ...altGraph,
       altKey: false,
+      ctrlKey: false,
       getModifierState: vi.fn().mockReturnValue(false),
       type: "keyup",
     });
-    dispatch({ ...control, ctrlKey: false, type: "keyup" });
 
     expect(inputSpy.mock.calls).toEqual([
       ["\x1b[17;29;0;1;8;1_", false],
       ["\x1b[18;56;0;1;265;1_", false],
-      ["\x1b[18;56;0;0;264;1_", false],
-      ["\x1b[17;29;0;0;0;1_", false],
+      ["\x1b[17;29;0;0;9;1_", false],
+      ["\x1b[18;56;0;0;256;1_", false],
     ]);
   });
 
@@ -1187,6 +1223,27 @@ describe("CustomKeyEventHandlerAddon", () => {
         ["\x1b[96;82;48;0;2;1_", true],
         ["\x1b[18;56;0;0;0;1_", false],
       ]);
+    });
+
+    it("registers no key for the synthetic character pair", () => {
+      // The pair sends its own key-up; no keyup event belongs to it.
+      setupWin32InputMode();
+      triggerCsi("?", "h", [9001]);
+      dispatch(alt);
+      dispatch(digit);
+      dispatch({ ...digit, type: "keyup" });
+      dispatch({ ...alt, altKey: false, type: "keyup" });
+      dispatch(character);
+      expect(inputSpy).toHaveBeenLastCalledWith(
+        "\x1b[0;0;233;1;0;1_\x1b[0;0;233;0;0;1_",
+        true,
+      );
+      inputSpy.mockClear();
+
+      expect(
+        dispatch({ code: "", key: "Unidentified", keyCode: 0, type: "keyup" }),
+      ).toEqual({ cancelled: true, result: false });
+      expect(inputSpy).not.toHaveBeenCalled();
     });
   });
 
