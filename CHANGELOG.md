@@ -1,5 +1,22 @@
 # obsidian-terminal <!-- markdownlint-disable-file MD024 -->
 
+## 3.30.0
+
+### Minor Changes
+
+- 6d1012e: Double-click a terminal tab's title to rename it. The Rename terminal dialog now selects the current name, uses Rename and Cancel buttons, and no longer shows a stray line under the name field. ([GH#223](https://github.com/polyipseity/obsidian-terminal/pull/223) by [@janah01](https://github.com/janah01))
+- 6aa2239: A terminal tab now shows the logo of the program running in it, such as Claude Code, Codex, lazygit or Node.js, and the terminal icon again when the program exits. On macOS and Linux the program is detected; on every platform a program can name itself with OSC 7501 while Program status is Still or Animated. Turn it off with the new Program icon setting. ([GH#224](https://github.com/polyipseity/obsidian-terminal/pull/224) by [@janah01](https://github.com/janah01))
+
+### Patch Changes
+
+- 7dea6a1: On Windows, pressing Caps Lock, Num Lock, Scroll Lock or the menu key while dropped files are being looked up no longer discards the drop. ([GH#225](https://github.com/polyipseity/obsidian-terminal/pull/225) by [@janah01](https://github.com/janah01))
+- 71b03ee: Opening Find in a terminal now puts the cursor in the search box the first time. ([GH#221](https://github.com/polyipseity/obsidian-terminal/pull/221) by [@janah01](https://github.com/janah01))
+- 32db18a: Fix a terminal with Follow theme showing as a box of a different shade in a sidebar. It now takes the background of the pane it sits in, and updates when the tab moves between the main area, a sidebar and a pop-out window. ([GH#227](https://github.com/polyipseity/obsidian-terminal/pull/227), [GH#228](https://github.com/polyipseity/obsidian-terminal/pull/228) by [@janah01](https://github.com/janah01))
+- cb70b87: A profile with no type in the settings file is reported as malformed again, with a recovery copy and the Recover button highlighted. ([GH#222](https://github.com/polyipseity/obsidian-terminal/pull/222) by [@janah01](https://github.com/janah01))
+- f7a1bf2: The reset button of a profile's executable restores the command of the preset the profile was made from, such as cmd for the Windows default profiles. A Bash profile used on Windows resets to `bash`. ([GH#226](https://github.com/polyipseity/obsidian-terminal/pull/226) by [@janah01](https://github.com/janah01))
+- 3b6a216: Fix dropdowns in the plugin's settings, such as Program status, sometimes being too narrow and cutting off their text. ([GH#230](https://github.com/polyipseity/obsidian-terminal/pull/230) by [@janah01](https://github.com/janah01))
+- b5bc63d: On Windows, a hotkey that Obsidian handles while a terminal has focus no longer sends the release of its key to the shell. ([GH#229](https://github.com/polyipseity/obsidian-terminal/pull/229) by [@janah01](https://github.com/janah01))
+
 ## 3.29.2
 
 ### Patch Changes
