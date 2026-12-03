@@ -623,6 +623,30 @@ describe("the first start of this version over what 3.29.0 saved", () => {
     },
   );
 
+  it("starts with numeric profile platforms and reports the original settings as malformed", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {}),
+      stored = {
+        ...released329,
+        profiles: {
+          ...released329.profiles,
+          "custom-integrated": {
+            ...released329.profiles["custom-integrated"],
+            platforms: 0,
+          },
+        },
+      },
+      { plugin } = await start(vault(stored), device());
+
+    expect(errors).toHaveBeenCalledWith(
+      plugin.language.value.t("errors.malformed-data"),
+      stored,
+      expect.anything(),
+    );
+    expect(Object.values(plugin.localSettings.value.recovery)).toEqual([
+      JSON.stringify(stored, null, 2),
+    ]);
+  });
+
   it("starts from what 3.28.0 saved without a report and loses nothing either", async () => {
     const errors = vi.spyOn(console, "error"),
       vlt = vault(released328),

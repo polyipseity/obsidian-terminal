@@ -398,6 +398,46 @@ describe("src/settings-data.ts", () => {
     expect(Settings.Profile.DEFAULTS.integrated.environment).toEqual([]);
   });
 
+  describe.each([
+    Settings.Profile.DEFAULTS.integrated,
+    Settings.Profile.DEFAULTS.external,
+  ])("Profile.fix for $type profiles", (profile) => {
+    it.each([
+      { platforms: 0 },
+      { platforms: "win32" },
+      { platforms: true },
+      { platforms: null },
+      { platforms: [] },
+    ])(
+      "replaces platforms $platforms with the defaults and reports the profile as invalid",
+      ({ platforms }) => {
+        const fixed = Settings.Profile.fix({ ...profile, platforms });
+        expect(fixed.value).toHaveProperty("platforms", profile.platforms);
+        expect(fixed.valid).toBe(false);
+      },
+    );
+  });
+
+  it("Profile.fix preserves a valid Windows-only platforms object", () => {
+    const profile = {
+      ...Settings.Profile.DEFAULTS.integrated,
+      platforms: { win32: true },
+    };
+    const fixed = Settings.Profile.fix(profile);
+    expect(fixed.value).toEqual(profile);
+    expect(fixed.valid).toBe(true);
+  });
+
+  it("Settings.fix loads settings whose single profile has numeric platforms", () => {
+    const settings = {
+      ...Settings.DEFAULT,
+      profiles: {
+        shell: { ...Settings.Profile.DEFAULTS.integrated, platforms: 0 },
+      },
+    };
+    expect(() => Settings.fix(settings)).not.toThrow();
+  });
+
   it("Profile.fix coerces a bad environment to the empty default", () => {
     const external = Settings.Profile.fix({
       type: "external",
