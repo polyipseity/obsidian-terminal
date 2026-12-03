@@ -3067,6 +3067,31 @@ describe("program status row", () => {
     }
   });
 
+  it("refreshes the displayed controls on external changes only while the tab is open", async () => {
+    const { context, dropdown, tab } = await drawSettingsTab("none"),
+      setValue = vi.spyOn(dropdown, "setValue");
+    try {
+      tab.display();
+      await context.settings.mutate((settings) => {
+        settings.tabStatus = "still";
+      });
+      tab.refreshAfterExternalChange();
+      expect(dropdown.getValue()).toBe("still");
+
+      tab.hide();
+      await context.settings.mutate((settings) => {
+        settings.tabStatus = "animated";
+      });
+      setValue.mockClear();
+      tab.refreshAfterExternalChange();
+      expect(setValue).not.toHaveBeenCalled();
+      tab.display();
+      expect(dropdown.getValue()).toBe("animated");
+    } finally {
+      tab.dispose();
+    }
+  });
+
   it("measures its dropdown again once the Settings window has its styles", async () => {
     const { dropdown, tab } = await drawSettingsTab("animated"),
       resizeToFit = vi.fn(),

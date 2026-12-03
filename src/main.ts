@@ -9,7 +9,7 @@ import {
   semVerString,
 } from "@polyipseity/obsidian-plugin-library";
 import AsyncLock from "async-lock";
-import { isNil, isPlainObject } from "es-toolkit/predicate";
+import { isEqual, isNil, isPlainObject } from "es-toolkit/predicate";
 import { type App, Plugin, type PluginManifest } from "obsidian";
 import { PluginLocales } from "../assets/locales.js";
 import { loadDocumentations } from "./documentations.js";
@@ -19,7 +19,7 @@ import { EarlyPatchManager, loadPatch } from "./patch.js";
 import { migrateProfileChoice } from "./profile-choice.js";
 import { LocalSettings, Settings } from "./settings-data.js";
 import { TerminalSettingsManager } from "./settings-manager.js";
-import { loadSettings } from "./settings.js";
+import { type SettingTab, loadSettings } from "./settings.js";
 import { loadTerminal } from "./terminal/load.js";
 import { DeveloperConsolePseudoterminal } from "./terminal/pseudoterminal.js";
 
@@ -37,6 +37,7 @@ export class TerminalPlugin
   public readonly earlyPatch;
   public readonly statusBarHider = new StatusBarHider(this);
   #externalSettingsReads?: AsyncLock;
+  #settingTab?: SettingTab;
 
   public constructor(app: App, manifest: PluginManifest) {
     const earlyPatch = new EarlyPatchManager(app, { maxHistory: MAX_HISTORY });
@@ -74,7 +75,8 @@ export class TerminalPlugin
     await reads?.acquire("read", async () => {
       const data: unknown = await this.loadData();
       if (reads !== this.#externalSettingsReads || !isPlainObject(data)) return;
-      const merged = { ...this.settings.value, ...data };
+      const current = this.settings.value,
+        merged = { ...current, ...data };
       // Older devices store the keymappings without their defaults version.
       if (
         Object.hasOwn(data, "keymappings") &&
@@ -84,7 +86,21 @@ export class TerminalPlugin
       }
       // The manager backs up rejected input in local storage. Give it only
       // the settings this version understands when reloading a peer's file.
-      await this.settings.read(() => Settings.fix(merged).value);
+      const next = Settings.fix(merged).value;
+      if (next.keymappingDefaultsVersion === undefined) {
+        // Give live terminals the complete list in a single read.
+        Settings.addKeymappingDefaults(next);
+      }
+      // Keep a pending Undo on identical reads. Profile key order matters
+      // because it supplies the fallback for this device's profile order.
+      if (
+        isEqual(current, next) &&
+        isEqual(Object.keys(current.profiles), Object.keys(next.profiles))
+      ) {
+        return;
+      }
+      await this.settings.read(() => next);
+      this.#settingTab?.refreshAfterExternalChange();
     });
   }
 
@@ -141,7 +157,10 @@ export class TerminalPlugin
           loadIcons(this);
         }),
         Promise.resolve().then(() => {
-          loadSettings(this, loadDocumentations(this, isNil(loaded)));
+          this.#settingTab = loadSettings(
+            this,
+            loadDocumentations(this, isNil(loaded)),
+          );
         }),
         Promise.resolve().then(() => {
           loadTerminal(this);
@@ -161,6 +180,7 @@ export class TerminalPlugin
       this.#externalSettingsReads = new AsyncLock();
       this.register(() => {
         this.#externalSettingsReads = undefined;
+        this.#settingTab = undefined;
       });
     })().catch((error: unknown) => {
       self.console.error(error);

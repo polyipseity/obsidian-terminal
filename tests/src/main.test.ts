@@ -10,7 +10,7 @@ import {
   type Platform,
   StorageSettingsManager,
 } from "@polyipseity/obsidian-plugin-library";
-import { App, Component, FileSystemAdapter } from "obsidian";
+import { App, Component, FileSystemAdapter, Plugin } from "obsidian";
 import { isEqual } from "es-toolkit/predicate";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TerminalPlugin } from "../../src/main.js";
@@ -652,14 +652,104 @@ describe("settings synced while the plugin is running", () => {
     firstRead.resolve({ noticeTimeout: 42, showProgramIcon: false });
     await Promise.all([first, second]);
     expect(plugin.settings.value).toMatchObject({
-      keymappings: released329.keymappings,
+      keymappingDefaultsVersion: Settings.KEYMAPPING_DEFAULTS_VERSION,
+      keymappings: [...released329.keymappings, WINDOWS_PALETTE, MACOS_PALETTE],
       noticeTimeout: 43,
       showProgramIcon: false,
     });
-    expect(plugin.settings.value).not.toHaveProperty(
-      "keymappingDefaultsVersion",
-    );
   });
+
+  it.each([
+    ["missing", released329],
+    [
+      "saved as Ignore",
+      fix3290({
+        ...released329,
+        keymappings: [
+          ...released329.keymappings,
+          WINDOWS_PALETTE,
+          MACOS_PALETTE,
+        ],
+      }).value,
+    ],
+  ] as const)(
+    "restores palette keys %s from 3.29.0 without saving",
+    async (_label, peer) => {
+      const vlt = vault(Settings.DEFAULT),
+        { plugin } = await start(vlt, device(local329)),
+        write = vi.spyOn(plugin.settings, "write"),
+        writeLocal = vi.spyOn(plugin.localSettings, "write"),
+        saveData = vi.spyOn(plugin, "saveData").mockClear();
+      vlt.data = peer;
+      await plugin.onExternalSettingsChange();
+
+      expect(plugin.settings.value.keymappings).toStrictEqual([
+        ...released329.keymappings,
+        WINDOWS_PALETTE,
+        MACOS_PALETTE,
+      ]);
+      expect(plugin.settings.value.keymappingDefaultsVersion).toBe(
+        Settings.KEYMAPPING_DEFAULTS_VERSION,
+      );
+      expect(write).not.toHaveBeenCalled();
+      expect(writeLocal).not.toHaveBeenCalled();
+      expect(saveData).not.toHaveBeenCalled();
+      expect(vlt.data).toEqual(peer);
+    },
+  );
+
+  it.each(["open", "hidden"])(
+    "uses the synced settings for Undo when the tab was %s",
+    async (visibility) => {
+      const registerTab = vi.spyOn(Plugin.prototype, "addSettingTab"),
+        vlt = vault(Settings.DEFAULT),
+        { plugin } = await start(vlt, device(local329)),
+        tab = registerTab.mock.calls[0]?.[0],
+        undoTooltip = plugin.language.value.t(
+          "settings.all-settings-actions.undo",
+        ),
+        undo = (): void => {
+          const button = buttons.findLast(
+            (b) => b.getTooltip() === undoTooltip,
+          );
+          if (!button) throw new Error("Missing Undo button");
+          button.click();
+        },
+        peer = {
+          ...Settings.DEFAULT,
+          noticeTimeout: 42,
+          profiles: released329.profiles,
+        },
+        write = vi.spyOn(plugin.settings, "write");
+      if (!tab) throw new Error("Missing settings tab");
+      tab.display();
+      await plugin.settings.mutate((settings) => {
+        settings.noticeTimeout = 41;
+      });
+      if (visibility === "hidden") tab.hide();
+      vlt.data = peer;
+      await plugin.onExternalSettingsChange();
+      if (visibility === "hidden") tab.display();
+
+      undo();
+      await tick();
+      expect(write).not.toHaveBeenCalled();
+      expect(plugin.settings.value).toEqual(peer);
+
+      await plugin.settings.mutate((settings) => {
+        settings.noticeTimeout = 43;
+      });
+      // A notification for an identical file must preserve this local Undo.
+      vlt.data = json(plugin.settings.value);
+      await plugin.onExternalSettingsChange();
+      undo();
+      await vi.waitFor(() => {
+        expect(write).toHaveBeenCalledOnce();
+      });
+      await write.mock.results[0]?.value;
+      expect(vlt.data).toEqual(peer);
+    },
+  );
 
   it("preserves a peer's added and renamed profiles when moving an open list row down", async () => {
     const { linuxIntegratedDefault, developerConsole } = released329.profiles,

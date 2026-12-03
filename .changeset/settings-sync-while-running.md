@@ -2,4 +2,4 @@
 "obsidian-terminal": patch
 ---
 
-Settings that another device syncs in while Obsidian is open are no longer overwritten by the next change on this device. Saving the Profiles list no longer removes or undoes profile changes made on another device. (by [@janah01](https://github.com/janah01))
+Terminal picks up settings from other devices while Obsidian is open. Command palette shortcuts keep working, and Undo starts from the updated settings. Saving the Profiles list preserves edits from other devices. Reordering profiles affects only this device. (by [@janah01](https://github.com/janah01))

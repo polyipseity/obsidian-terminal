@@ -55,6 +55,7 @@ import {
 import { setSettingDesc } from "./utils.js";
 
 export class SettingTab extends AdvancedSettingTab<Settings> {
+  #visible = false;
   #unregisterPythonDiagnosis?: () => void;
   #setPythonWidgetsVisible?: (visible: boolean) => void;
   // Stops the redraw that `display()` has pending. Unset once it ran.
@@ -68,9 +69,15 @@ export class SettingTab extends AdvancedSettingTab<Settings> {
   }
 
   public override display(): void {
+    this.#visible = true;
     this.#setPythonWidgetsVisible?.(true);
     super.display();
     this.#redrawWhenStyled();
+  }
+
+  /** Refresh the controls and start Undo from the synced settings. */
+  public refreshAfterExternalChange(): void {
+    if (this.#visible) super.display();
   }
 
   /**
@@ -93,6 +100,7 @@ export class SettingTab extends AdvancedSettingTab<Settings> {
   }
 
   public override hide(): void {
+    this.#visible = false;
     this.#cancelStyledRedraw?.();
     this.#cancelStyledRedraw = void 0;
     this.#setPythonWidgetsVisible?.(false);
@@ -100,6 +108,7 @@ export class SettingTab extends AdvancedSettingTab<Settings> {
   }
 
   protected override onUnload(): void {
+    this.#visible = false;
     this.#cancelStyledRedraw?.();
     this.#cancelStyledRedraw = void 0;
     this.#unregisterPythonDiagnosis?.();
@@ -1445,7 +1454,9 @@ export class SettingTab extends AdvancedSettingTab<Settings> {
 export function loadSettings(
   context: TerminalPlugin,
   docs: loadDocumentations.Loaded,
-): void {
-  context.addSettingTab(new SettingTab(context, docs));
+): SettingTab {
+  const tab = new SettingTab(context, docs);
+  context.addSettingTab(tab);
   registerSettingsCommands(context);
+  return tab;
 }
