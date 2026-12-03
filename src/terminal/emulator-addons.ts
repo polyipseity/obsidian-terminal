@@ -1891,6 +1891,12 @@ export namespace RightClickActionAddon {
   export type Action = (typeof ACTIONS)[number];
 }
 
+interface PendingComposition {
+  readonly timer: number;
+  /** Mapped strings and Win32 record callbacks in event order. Mode reset keeps only the strings. */
+  inputs: (string | ((target: Terminal | null) => void))[];
+}
+
 /**
  * Unified custom key event handler addon that consolidates all key interception.
  *
@@ -1940,9 +1946,9 @@ export namespace RightClickActionAddon {
  * starts an IME composition (`isImeKeyEvent`) and the clipboard chords
  * (`isWin32ClipboardChord`). A key-up record is sent only for a key whose
  * key-down record was sent, tracked by physical key, so a keydown that
- * Obsidian or a keymapping consumed sends neither. After an IME commit,
- * Win32 records wait for xterm to send the text, then reach the PTY in the
- * order of the keyboard events.
+ * Obsidian or a keymapping consumed sends neither. After an IME commit on
+ * Windows, Win32 records and keymapping output wait for xterm to send the
+ * text, then reach the PTY in keyboard event order.
  */
 export class CustomKeyEventHandlerAddon implements ITerminalAddon {
   readonly #disposer = new Functions({ async: false, settled: true });
@@ -1969,11 +1975,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
    * key held through `DECRST 9001` and `DECSET 9001` keeps its entry; a
    * keyup while the mode is off removes it. Only disposal clears it. */
   readonly #win32SentKeyDowns = new Set<string>();
-  /** Keyboard records collected after each compositionend, in event order. */
-  readonly #pendingCompositions: {
-    readonly timer: number;
-    readonly records: ((target: Terminal | null) => void)[];
-  }[] = [];
+  readonly #pendingCompositions: PendingComposition[] = [];
 
   public constructor(
     protected readonly currentPlatform: string,
@@ -1996,9 +1998,12 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
     this.#disposer.length = 0;
     this.#terminal = null;
     this.#win32InputMode = null;
-    this.#resetWin32InputMode();
-    for (const { timer } of this.#pendingCompositions) self.clearTimeout(timer);
+    for (const { inputs, timer } of this.#pendingCompositions) {
+      self.clearTimeout(timer);
+      inputs.length = 0;
+    }
     this.#pendingCompositions.length = 0;
+    this.#resetWin32InputMode();
     this.#win32SentKeyDowns.clear();
   }
 
@@ -2272,8 +2277,16 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
       target?.input(data, wasUserInput);
     };
     const pending = this.#pendingCompositions.at(-1);
-    if (pending) pending.records.push(write);
+    if (pending) pending.inputs.push(write);
     else write(this.#terminal);
+  }
+
+  #sendMapped(terminal: Terminal, data: string): void {
+    const pending = this.#pendingCompositions.at(-1);
+    // With Win32 input mode off, an unmapped key reaching xterm before the timer
+    // can go out with the syllable ahead of queued mappings. Real key presses arrive much later.
+    if (pending) pending.inputs.push(data);
+    else terminal.input(data);
   }
 
   #watchComposition(terminal: Terminal): void {
@@ -2292,16 +2305,23 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
     }
 
     const onEnd = (): void => {
-      const records: ((target: Terminal | null) => void)[] = [];
       // xterm's compositionend listener registered its zero-delay timer first.
       // A new compositionstart can precede both timers and leaves both intact.
-      const timer = self.setTimeout(() => {
-        while (records.length) records.shift()?.(terminal);
-        if (this.#pendingCompositions[0]?.records === records) {
-          this.#pendingCompositions.shift();
-        }
-      }, 0);
-      this.#pendingCompositions.push({ records, timer });
+      // If two commits precede xterm's first timer, it sends both texts together before the intervening records.
+      const pending: PendingComposition = {
+        inputs: [],
+        timer: self.setTimeout(() => {
+          while (pending.inputs.length) {
+            const input = pending.inputs.shift();
+            if (typeof input === "string") terminal.input(input);
+            else input?.(terminal);
+          }
+          if (this.#pendingCompositions[0] === pending) {
+            this.#pendingCompositions.shift();
+          }
+        }, 0),
+      };
+      this.#pendingCompositions.push(pending);
     };
     textarea.addEventListener("compositionend", onEnd);
     this.#disposer.push(() => {
@@ -2349,9 +2369,12 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
     // Drop unsent records, including their keydowns. A queued keyup still
     // releases a previously sent key. A new DECSET can use the same pending
     // composition, so its timer stays until xterm has delivered the text.
-    for (const { records } of this.#pendingCompositions) {
-      for (const write of records) write(null);
-      records.length = 0;
+    for (const pending of this.#pendingCompositions) {
+      pending.inputs = pending.inputs.filter((input) => {
+        if (typeof input === "string") return true;
+        input(null);
+        return false;
+      });
     }
     this.#deadKey = "none";
     this.#deadKeyVirtualKey = 0;
@@ -2407,7 +2430,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
         break;
       case "sendEscapeSequence":
         // Send ESC (\x1b) followed by actionArg.
-        terminal.input("\x1b" + mapping.actionArg);
+        this.#sendMapped(terminal, "\x1b" + mapping.actionArg);
         break;
       case "sendHexCode": {
         // actionArg is space-separated hex bytes, e.g. "01 0d".
@@ -2419,7 +2442,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
           .map((n) => String.fromCharCode(n))
           .join("");
         if (chars) {
-          terminal.input(chars);
+          this.#sendMapped(terminal, chars);
         }
         break;
       }
@@ -2431,7 +2454,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
           .replace(/\\t/g, "\t")
           .replace(/\\e/g, "\x1b")
           .replace(/\\a/g, "\x07");
-        terminal.input(text);
+        this.#sendMapped(terminal, text);
         break;
       }
       // No default

@@ -1980,6 +1980,7 @@ describe("CustomKeyEventHandlerAddon", () => {
 describe("IME composition ordering under Win32 input mode", () => {
   const space = { code: "Space", key: " ", keyCode: 32 },
     enter = { code: "Enter", key: "Enter", keyCode: 13 },
+    shiftEnter = { ...enter, shiftKey: true },
     period = { code: "Period", key: ".", keyCode: 190 },
     encoder = new Win32InputMode(),
     sent = vi.fn<(data: string) => void>();
@@ -2002,14 +2003,20 @@ describe("IME composition ordering under Win32 input mode", () => {
     vi.useRealTimers();
   });
 
-  function openTerminal(
+  function openTerminal({
     activateBeforeOpen = false,
-  ): CustomKeyEventHandlerAddon {
+    keymappings = Settings.DEFAULT.keymappings,
+    supportsWin32InputMode = true,
+  }: {
+    readonly activateBeforeOpen?: boolean;
+    readonly keymappings?: readonly Settings.Keymapping[];
+    readonly supportsWin32InputMode?: boolean;
+  } = {}): CustomKeyEventHandlerAddon {
     const addon = new CustomKeyEventHandlerAddon(
       "win32",
-      () => [],
+      () => keymappings,
       () => false,
-      () => true,
+      () => supportsWin32InputMode,
     );
     if (!activateBeforeOpen) terminal.open(host);
     terminal.loadAddon(addon);
@@ -2050,6 +2057,11 @@ describe("IME composition ordering under Win32 input mode", () => {
     );
   }
 
+  function press(init: KeyboardEventInit): void {
+    key("keydown", init);
+    key("keyup", init);
+  }
+
   function record(type: "keydown" | "keyup", init: KeyboardEventInit): string {
     return encoder.encode(new KeyboardEvent(type, init), type === "keydown");
   }
@@ -2079,6 +2091,131 @@ describe("IME composition ordering under Win32 input mode", () => {
     },
   );
 
+  it.each([
+    { backend: "ConPTY", supportsWin32InputMode: true },
+    { backend: "ConHost", supportsWin32InputMode: false },
+  ])(
+    "sends 동 before Shift+Enter on $backend",
+    ({ supportsWin32InputMode }) => {
+      openTerminal({ supportsWin32InputMode });
+      startComposition("동");
+      vi.advanceTimersByTime(0);
+      key("keydown", {
+        code: "ShiftLeft",
+        key: "Shift",
+        keyCode: 16,
+        shiftKey: true,
+        isComposing: true,
+      });
+      key("keydown", {
+        ...shiftEnter,
+        key: "Process",
+        keyCode: 229,
+        isComposing: true,
+      });
+      endComposition("동");
+      press(shiftEnter);
+      expect(sent).not.toHaveBeenCalled();
+      vi.runAllTimers();
+
+      expect(sent.mock.calls.flat()).toEqual(["동", "\x1b\r"]);
+    },
+  );
+
+  it("sends the Space records before a later Shift+Enter after a commit", () => {
+    openTerminal();
+    commit("동");
+    press(space);
+    press(shiftEnter);
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual([
+      "동",
+      record("keydown", space),
+      record("keyup", space),
+      "\x1b\r",
+    ]);
+  });
+
+  it("keeps text and hex mappings in order with intervening records", () => {
+    openTerminal({
+      keymappings: [
+        ...Settings.DEFAULT.keymappings,
+        {
+          ...Settings.Keymapping.DEFAULT,
+          key: "F1",
+          action: "sendText",
+          actionArg: "\\n",
+        },
+        {
+          ...Settings.Keymapping.DEFAULT,
+          key: "F2",
+          action: "sendHexCode",
+          actionArg: "01 7f",
+        },
+      ],
+    });
+    const input = vi.spyOn(terminal, "input");
+    commit("동");
+    press({ code: "F1", key: "F1", keyCode: 112 });
+    press(space);
+    press({ code: "F2", key: "F2", keyCode: 113 });
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual([
+      "동",
+      "\n",
+      record("keydown", space),
+      record("keyup", space),
+      "\x01\x7f",
+    ]);
+    expect(input).toHaveBeenCalledWith("\n");
+    expect(input).toHaveBeenCalledWith("\x01\x7f");
+  });
+
+  it("keeps mapped output behind the commit when mode reset drops a record", () => {
+    openTerminal();
+    startComposition("동");
+    vi.advanceTimersByTime(0);
+    // Let xterm parse the reset before it runs the composition timer.
+    terminal.write("\x1b[?9001l");
+    endComposition("동");
+    key("keydown", space);
+    press(shiftEnter);
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual(["동", "\x1b\r"]);
+  });
+
+  it("discards queued mapped output on disposal", () => {
+    const addon = openTerminal();
+    commit("동");
+    press(shiftEnter);
+    addon.dispose();
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual(["동"]);
+  });
+
+  it("stops sending mapped output if the addon is disposed during a flush", () => {
+    const addon = openTerminal();
+    commit("동");
+    press(shiftEnter);
+    press(shiftEnter);
+    terminal.onData((data) => {
+      if (data === "\x1b\r") addon.dispose();
+    });
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual(["동", "\x1b\r"]);
+  });
+
+  it("sends Shift+Enter synchronously when no commit is pending", () => {
+    openTerminal();
+    key("keydown", shiftEnter);
+    expect(sent.mock.calls.flat()).toEqual(["\x1b\r"]);
+  });
+
   it("sends both key records synchronously when no commit is pending", () => {
     openTerminal();
     key("keydown", space);
@@ -2104,6 +2241,7 @@ describe("IME composition ordering under Win32 input mode", () => {
       if (data === "브") {
         endComposition("연");
         key("keydown", enter);
+        press(shiftEnter);
       }
     });
     vi.runAllTimers();
@@ -2116,6 +2254,7 @@ describe("IME composition ordering under Win32 input mode", () => {
       record("keyup", period),
       "연",
       record("keydown", enter),
+      "\x1b\r",
     ]);
   });
 
@@ -2192,7 +2331,7 @@ describe("IME composition ordering under Win32 input mode", () => {
   });
 
   it("orders the first commit when activated before the terminal opens", () => {
-    openTerminal(true);
+    openTerminal({ activateBeforeOpen: true });
     commit("깃");
     key("keydown", space);
     vi.runAllTimers();
