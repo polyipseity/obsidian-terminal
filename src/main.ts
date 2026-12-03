@@ -8,7 +8,8 @@ import {
   createI18n,
   semVerString,
 } from "@polyipseity/obsidian-plugin-library";
-import { isNil } from "es-toolkit/predicate";
+import AsyncLock from "async-lock";
+import { isNil, isPlainObject } from "es-toolkit/predicate";
 import { type App, Plugin, type PluginManifest } from "obsidian";
 import { PluginLocales } from "../assets/locales.js";
 import { loadDocumentations } from "./documentations.js";
@@ -35,6 +36,7 @@ export class TerminalPlugin
 
   public readonly earlyPatch;
   public readonly statusBarHider = new StatusBarHider(this);
+  #externalSettingsReads?: AsyncLock;
 
   public constructor(app: App, manifest: PluginManifest) {
     const earlyPatch = new EarlyPatchManager(app, { maxHistory: MAX_HISTORY });
@@ -65,6 +67,25 @@ export class TerminalPlugin
           lng: PluginLocales.DEFAULT_LANGUAGE,
         })
       : this.language.value.t("name");
+  }
+
+  public override async onExternalSettingsChange(): Promise<void> {
+    const reads = this.#externalSettingsReads;
+    await reads?.acquire("read", async () => {
+      const data: unknown = await this.loadData();
+      if (reads !== this.#externalSettingsReads || !isPlainObject(data)) return;
+      const merged = { ...this.settings.value, ...data };
+      // Older devices store the keymappings without their defaults version.
+      if (
+        Object.hasOwn(data, "keymappings") &&
+        !Object.hasOwn(data, "keymappingDefaultsVersion")
+      ) {
+        delete merged.keymappingDefaultsVersion;
+      }
+      // The manager backs up rejected input in local storage. Give it only
+      // the settings this version understands when reloading a peer's file.
+      await this.settings.read(() => Settings.fix(merged).value);
+    });
   }
 
   public override onload(): void {
@@ -137,6 +158,10 @@ export class TerminalPlugin
           statusBarHider.hide(() => settings.value.hideStatusBar === "always");
         }),
       ]);
+      this.#externalSettingsReads = new AsyncLock();
+      this.register(() => {
+        this.#externalSettingsReads = undefined;
+      });
     })().catch((error: unknown) => {
       self.console.error(error);
     });

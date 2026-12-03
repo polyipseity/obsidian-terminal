@@ -2142,6 +2142,43 @@ describe("default profile after profile list edits", () => {
     }
   });
 
+  it("uses the last submitted list for later edits in the same modal", async () => {
+    const { context, edit, tab, write } = await drawProfiles(custom);
+    try {
+      const { data, send } = edit(),
+        entries: Settings.Profile.Entry[] = [
+          ...data.entries,
+          ["added", custom.profiles.other],
+        ];
+      // The list can send its next edit while the first is still saving.
+      await Promise.all([
+        send({ ...data, entries }),
+        send({ ...data, entries: [...entries].reverse() }),
+      ]);
+      expect(context.localSettings.value.profileOrder).toEqual([
+        "added",
+        "other",
+        "mine",
+      ]);
+      await context.settings.mutate((settings) => {
+        settings.profiles["added"] = cloneAsWritable({
+          ...custom.profiles.other,
+          name: "Peer edit",
+        });
+      });
+      await send({ ...data, entries });
+      expect(context.settings.value.profiles["added"]?.name).toBe("Peer edit");
+      expect(write).toHaveBeenCalledOnce();
+      await send(data);
+      expect(Object.keys(context.settings.value.profiles)).toEqual([
+        "mine",
+        "other",
+      ]);
+    } finally {
+      tab.dispose();
+    }
+  });
+
   it("clears the default profile when Reset removes it", async () => {
     const { context, nextStart, reset, tab } = await drawProfiles(custom);
     try {

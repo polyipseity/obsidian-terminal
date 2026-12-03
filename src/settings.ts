@@ -14,6 +14,7 @@ import {
   setSanitizedInnerHTML,
   setTextToEnum,
 } from "@polyipseity/obsidian-plugin-library";
+import AsyncLock from "async-lock";
 import { cloneDeep } from "es-toolkit/object";
 import type { Setting } from "obsidian";
 import semverLt from "semver/functions/lt.js";
@@ -245,6 +246,10 @@ export class SettingTab extends AdvancedSettingTab<Settings> {
               .setIcon(i18n.t("asset:settings.profiles-edit-icon"))
               .setTooltip(i18n.t("settings.profiles-edit"))
               .onClick(() => {
+                const saves = new AsyncLock();
+                // Each edit submits the whole list. Compare it to the last
+                // list this modal submitted, starting with the one it opened.
+                let snapshot = settings.value.profiles;
                 new ProfileListModal(
                   context,
                   {
@@ -252,10 +257,12 @@ export class SettingTab extends AdvancedSettingTab<Settings> {
                     entries: deviceProfileEntries(context),
                   },
                   {
-                    callback: async (data): Promise<void> => {
-                      await saveProfileList(context, data);
-                      this.postMutate(true);
-                    },
+                    callback: async (data): Promise<void> =>
+                      saves.acquire("profiles", async () => {
+                        await saveProfileList(context, data, snapshot);
+                        snapshot = Object.fromEntries(data.entries);
+                        this.postMutate(true);
+                      }),
                     description: (): string =>
                       i18n.t("settings.profile-list.description"),
                   },

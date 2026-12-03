@@ -93,27 +93,33 @@ export async function migrateProfileChoice(context: Context): Promise<void> {
 }
 
 /**
- * Stores an edit from the profile list. The order and the default go to this
- * device. In `data.json`, profiles keep their place, new ones go last, and its
- * default is cleared only when its profile was deleted; `data.json` is not
- * written when nothing in it changed, as after a move or a new default.
+ * Applies the list's changes since its snapshot to the current profiles.
+ * The device stores the list order and selected default. A shared save keeps
+ * existing profiles in place, appends additions and clears the shared default
+ * only if the list deleted it.
  */
 export async function saveProfileList(
   context: Context,
   data: ProfileListModal.Data,
+  snapshot: Settings.Profiles = context.settings.value.profiles,
 ): Promise<void> {
   const { localSettings, settings } = context,
     { defaultProfile, profiles } = settings.value,
     listed = new Map(data.entries),
-    nextProfiles = Object.fromEntries([
-      ...Object.keys(profiles).flatMap((id) => {
-        const profile = listed.get(id);
-        return profile ? [[id, profile] as const] : [];
-      }),
-      ...data.entries.filter(([id]) => !Object.hasOwn(profiles, id)),
-    ]),
+    merged = new Map(Object.entries(profiles));
+  for (const id of Object.keys(snapshot)) {
+    if (!listed.has(id)) merged.delete(id);
+  }
+  for (const [id, profile] of listed) {
+    if (!isEqual(profile, Settings.Profile.byId(snapshot, id))) {
+      merged.set(id, profile);
+    }
+  }
+  const nextProfiles = Object.fromEntries(merged),
     nextDefault =
-      defaultProfile !== null && !listed.has(defaultProfile)
+      defaultProfile !== null &&
+      Object.hasOwn(snapshot, defaultProfile) &&
+      !listed.has(defaultProfile)
         ? null
         : defaultProfile;
   if (nextDefault !== defaultProfile || !isEqual(nextProfiles, profiles)) {

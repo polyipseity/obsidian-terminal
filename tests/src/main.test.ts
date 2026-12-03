@@ -14,6 +14,7 @@ import { App, Component, FileSystemAdapter } from "obsidian";
 import { isEqual } from "es-toolkit/predicate";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TerminalPlugin } from "../../src/main.js";
+import { ProfileListModal } from "../../src/modals.js";
 import { EarlyPatchManager } from "../../src/patch.js";
 import { deviceProfileEntries } from "../../src/profile-choice.js";
 import { Settings } from "../../src/settings-data.js";
@@ -28,7 +29,11 @@ const platform = vi.hoisted((): { current: Platform.All } => ({
 }));
 // Every button a settings row or dialog made, newest last.
 const buttons = vi.hoisted(
-  (): { click: () => void; getTooltip: () => string }[] => [],
+  (): {
+    readonly click: () => void;
+    readonly getTooltip: () => string;
+    readonly getRowName: () => string;
+  }[] => [],
 );
 vi.mock("@polyipseity/obsidian-plugin-library", async (importOriginal) => {
   const actual =
@@ -56,13 +61,19 @@ vi.mock("obsidian", async () => {
     public readonly controlEl = document.createElement("div");
     public constructor(containerEl: HTMLElement) {
       super(containerEl);
+      this.settingEl.append(this.controlEl);
       containerEl.append(this.settingEl);
+    }
+    public override setName(name: string | DocumentFragment): this {
+      this.nameEl.replaceChildren(name);
+      return this;
     }
     public override addButton(
       configure: (button: InstanceType<typeof actual.ButtonComponent>) => void,
     ): this {
       const button = Object.assign(new actual.ButtonComponent(this.controlEl), {
         buttonEl: document.createElement("button"),
+        getRowName: () => this.nameEl.textContent,
         removeCta: vi.fn(),
       });
       // The shared mock's button records its tooltip and clicks.
@@ -564,6 +575,161 @@ describe("Export settings to current file", () => {
     await vi.waitFor(() => {
       expect(written).toStrictEqual([plugin.settings.value]);
     });
+  });
+});
+
+describe("settings synced while the plugin is running", () => {
+  it("ignores a notification before the plugin has loaded", async () => {
+    vi.stubGlobal("localStorage", device().storage);
+    vi.spyOn(EarlyPatchManager.prototype, "load").mockImplementation(() => {});
+    const plugin = new TerminalPlugin(new App(), {
+        author: "test",
+        description: "test",
+        id: ID,
+        minAppVersion: "1.4.11",
+        name: "Terminal",
+        version: "3.29.2",
+      }),
+      read = vi.spyOn(plugin.settings, "read");
+    await plugin.onExternalSettingsChange();
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("preserves a peer's notice timeout when saving an unrelated setting", async () => {
+    const vlt = vault(Settings.DEFAULT),
+      { plugin } = await start(vlt, device(local329));
+    vlt.data = { ...Settings.DEFAULT, noticeTimeout: 42 };
+
+    await plugin.onExternalSettingsChange();
+    await plugin.settings.mutate((settings) => {
+      settings.addToContextMenu = false;
+    });
+    await plugin.settings.write();
+    expect(vlt.data).toHaveProperty("addToContextMenu", false);
+    expect(vlt.data).toHaveProperty("noticeTimeout", 42);
+  });
+
+  it("reads a partial data.json without writing either store", async () => {
+    const vlt = vault({ ...Settings.DEFAULT, showProgramIcon: false }),
+      dev = device(local329),
+      { plugin, localMutate } = await start(vlt, dev),
+      saveData = vi.spyOn(plugin, "saveData").mockClear(),
+      write = vi.spyOn(plugin.settings, "write"),
+      writeLocal = vi.spyOn(plugin.localSettings, "write"),
+      before = dev.local(),
+      peer = { noticeTimeout: 42, newerSetting: true };
+    localMutate.mockClear();
+    vlt.data = peer;
+
+    await plugin.onExternalSettingsChange();
+
+    expect(plugin.settings.value).toMatchObject({
+      noticeTimeout: 42,
+      showProgramIcon: false,
+    });
+    expect(vlt.data).toEqual(peer);
+    expect(write).not.toHaveBeenCalled();
+    expect(saveData).not.toHaveBeenCalled();
+    expect(localMutate).not.toHaveBeenCalled();
+    expect(writeLocal).not.toHaveBeenCalled();
+    expect(dev.local()).toEqual(before);
+  });
+
+  it("applies overlapping notifications in order, including unversioned keymappings", async () => {
+    const { plugin } = await start(vault(Settings.DEFAULT), device(local329)),
+      firstRead = Promise.withResolvers<unknown>(),
+      loadData = vi
+        .spyOn(plugin, "loadData")
+        .mockClear()
+        .mockReturnValueOnce(firstRead.promise)
+        .mockResolvedValueOnce({
+          keymappings: released329.keymappings,
+          noticeTimeout: 43,
+        }),
+      first = plugin.onExternalSettingsChange(),
+      second = plugin.onExternalSettingsChange();
+    expect(loadData).toHaveBeenCalledOnce();
+    firstRead.resolve({ noticeTimeout: 42, showProgramIcon: false });
+    await Promise.all([first, second]);
+    expect(plugin.settings.value).toMatchObject({
+      keymappings: released329.keymappings,
+      noticeTimeout: 43,
+      showProgramIcon: false,
+    });
+    expect(plugin.settings.value).not.toHaveProperty(
+      "keymappingDefaultsVersion",
+    );
+  });
+
+  it("preserves a peer's added and renamed profiles when moving an open list row down", async () => {
+    const { linuxIntegratedDefault, developerConsole } = released329.profiles,
+      initial = {
+        ...Settings.DEFAULT,
+        profiles: { linuxIntegratedDefault, developerConsole },
+      },
+      vlt = vault(initial),
+      local = { ...local329, defaultProfile: "developerConsole" },
+      dev = device({ ...local, profileOrder: [] }),
+      { plugin } = await start(vlt, dev),
+      { t } = plugin.language.value,
+      saveData = vi.spyOn(plugin, "saveData"),
+      open = vi.spyOn(ProfileListModal.prototype, "open");
+    buttons
+      .findLast(
+        (b) =>
+          b.getRowName() === t("settings.profiles") &&
+          b.getTooltip() === t("settings.profiles-edit"),
+      )
+      ?.click();
+    const list = open.mock.contexts[0];
+    if (!(list instanceof ProfileListModal))
+      throw new Error("Profiles list did not open");
+    try {
+      vlt.data = {
+        ...initial,
+        profiles: {
+          ...initial.profiles,
+          linuxIntegratedDefault: {
+            ...linuxIntegratedDefault,
+            name: "Peer Linux",
+          },
+          "peer-probe": { ...developerConsole, name: "Peer probe" },
+        },
+      };
+      await plugin.onExternalSettingsChange();
+      saveData.mockClear();
+
+      // The list also draws spacer buttons without click handlers.
+      const moveDown = Array.from(
+        list.contentEl.querySelectorAll<HTMLElement>("[aria-label]"),
+      ).find(
+        (el) =>
+          el.getAttribute("aria-label") === t("components.list.move-down") &&
+          el.onclick,
+      );
+      if (!moveDown) throw new Error("Missing Move down button");
+      moveDown.click();
+    } finally {
+      list.close();
+    }
+    await vi.waitFor(() => {
+      expect(dev.local()).toHaveProperty("profileOrder.0", "developerConsole");
+    });
+    await settle(vlt, dev, plugin);
+
+    expect(vlt.data).toMatchObject({
+      profiles: {
+        linuxIntegratedDefault: { name: "Peer Linux" },
+        "peer-probe": { name: "Peer probe" },
+      },
+    });
+    expect(saveData).not.toHaveBeenCalled();
+    expect(dev.local()).toMatchObject(local);
+    expect(deviceProfileEntries(plugin).map(([id]) => id)).toEqual([
+      "developerConsole",
+      "linuxIntegratedDefault",
+      "peer-probe",
+    ]);
   });
 });
 
