@@ -60,6 +60,7 @@ import {
   VaultFileLinksAddon,
 } from "../../../src/terminal/emulator-addons.js";
 import { DETECTION_REPLY } from "../../../src/terminal/program-status.js";
+import { Win32InputMode } from "../../../src/terminal/win32-input-mode.js";
 import { tick } from "../../support/helpers.js";
 
 /** What `DragAndDropAddon` reads of the result of `stat`. */
@@ -1973,6 +1974,278 @@ describe("CustomKeyEventHandlerAddon", () => {
 
     expect(triggerCsi("?", "h", [9001])).toEqual([]);
     expect(triggerCsi("?", "l", [9001])).toEqual([]);
+  });
+});
+
+describe("IME composition ordering under Win32 input mode", () => {
+  const space = { code: "Space", key: " ", keyCode: 32 },
+    enter = { code: "Enter", key: "Enter", keyCode: 13 },
+    period = { code: "Period", key: ".", keyCode: 190 },
+    encoder = new Win32InputMode(),
+    sent = vi.fn<(data: string) => void>();
+  let host: HTMLElement;
+  let terminal: Terminal;
+  let textarea: HTMLTextAreaElement;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    host = document.body.appendChild(document.createElement("div"));
+    terminal = new Terminal();
+    sent.mockClear();
+    terminal.onData(sent);
+  });
+
+  afterEach(() => {
+    terminal.dispose();
+    host.remove();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  function openTerminal(
+    activateBeforeOpen = false,
+  ): CustomKeyEventHandlerAddon {
+    const addon = new CustomKeyEventHandlerAddon(
+      "win32",
+      () => [],
+      () => false,
+      () => true,
+    );
+    if (!activateBeforeOpen) terminal.open(host);
+    terminal.loadAddon(addon);
+    terminal.write("\x1b[?9001h");
+    vi.advanceTimersByTime(0);
+    if (activateBeforeOpen) terminal.open(host);
+    if (!terminal.textarea) throw new Error("Missing xterm helper textarea");
+    textarea = terminal.textarea;
+    return addon;
+  }
+
+  function startComposition(data: string): void {
+    textarea.dispatchEvent(
+      new CompositionEvent("compositionstart", { bubbles: true }),
+    );
+    textarea.dispatchEvent(
+      new CompositionEvent("compositionupdate", { bubbles: true, data }),
+    );
+    textarea.value += data;
+  }
+
+  function endComposition(data: string): void {
+    textarea.dispatchEvent(
+      new CompositionEvent("compositionend", { bubbles: true, data }),
+    );
+  }
+
+  function commit(data: string): void {
+    startComposition(data);
+    // Let xterm record the composed range before the IME commits it.
+    vi.advanceTimersByTime(0);
+    endComposition(data);
+  }
+
+  function key(type: string, init: KeyboardEventInit): void {
+    textarea.dispatchEvent(
+      new KeyboardEvent(type, { bubbles: true, cancelable: true, ...init }),
+    );
+  }
+
+  function record(type: "keydown" | "keyup", init: KeyboardEventInit): string {
+    return encoder.encode(new KeyboardEvent(type, init), type === "keydown");
+  }
+
+  it.each([space, enter, period])(
+    "sends 깃 before the $code key records",
+    (init) => {
+      openTerminal();
+      startComposition("깃");
+      vi.advanceTimersByTime(0);
+      key("keydown", {
+        ...init,
+        key: "Process",
+        keyCode: 229,
+        isComposing: true,
+      });
+      endComposition("깃");
+      key("keydown", init);
+      key("keyup", init);
+      vi.runAllTimers();
+
+      expect(sent.mock.calls.flat()).toEqual([
+        "깃",
+        record("keydown", init),
+        record("keyup", init),
+      ]);
+    },
+  );
+
+  it("sends both key records synchronously when no commit is pending", () => {
+    openTerminal();
+    key("keydown", space);
+    expect(sent.mock.calls.flat()).toEqual([record("keydown", space)]);
+    key("keyup", space);
+    expect(sent.mock.calls.flat()).toEqual([
+      record("keydown", space),
+      record("keyup", space),
+    ]);
+  });
+
+  it("keeps overlapping key presses in order when the next syllable starts", () => {
+    openTerminal();
+    commit("브");
+    key("keydown", space);
+    key("keydown", period);
+    startComposition("연");
+    key("keyup", space);
+    key("keyup", period);
+    expect(sent).not.toHaveBeenCalled();
+    // The IME finishes the next syllable between xterm's send and the waiting records.
+    terminal.onData((data) => {
+      if (data === "브") {
+        endComposition("연");
+        key("keydown", enter);
+      }
+    });
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual([
+      "브",
+      record("keydown", space),
+      record("keydown", period),
+      record("keyup", space),
+      record("keyup", period),
+      "연",
+      record("keydown", enter),
+    ]);
+  });
+
+  it("sends a late keyup synchronously and only once for a deferred keydown", () => {
+    openTerminal();
+    commit("동");
+    key("keydown", enter);
+    vi.runAllTimers();
+    expect(sent.mock.calls.flat()).toEqual(["동", record("keydown", enter)]);
+
+    key("keyup", enter);
+    key("keyup", enter);
+    expect(sent.mock.calls.flat()).toEqual([
+      "동",
+      record("keydown", enter),
+      record("keyup", enter),
+    ]);
+  });
+
+  it("pairs a queued dead-key character with the keyup of its original key", () => {
+    const dead = { code: "Quote", key: "Dead", keyCode: 222 },
+      e = { code: "KeyE", key: "e", keyCode: 69 },
+      composed = { key: "é", keyCode: 233 };
+    openTerminal();
+    commit("동");
+    key("keydown", dead);
+    key("keyup", dead);
+    key("keydown", e);
+    key("keypress", composed);
+    key("keyup", e);
+    key("keydown", period);
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual([
+      "동",
+      encoder.encode(new KeyboardEvent("keypress", composed), true, e.keyCode),
+      record("keyup", e),
+      record("keydown", period),
+    ]);
+  });
+
+  it("keeps the Alt+Numpad character pair and modifier records in order", () => {
+    const alt = { altKey: true, code: "AltLeft", key: "Alt", keyCode: 18 },
+      digit = { altKey: true, code: "Numpad0", key: "0", keyCode: 96 },
+      released = { ...alt, altKey: false },
+      character = { key: "é" };
+    openTerminal();
+    const input = vi.spyOn(terminal, "input");
+    // happy-dom reports AltGraph for left Alt. This keyboard uses left Alt alone.
+    vi.spyOn(KeyboardEvent.prototype, "getModifierState").mockImplementation(
+      function (this: KeyboardEvent, modifier: string): boolean {
+        return modifier === "Alt" && this.altKey;
+      },
+    );
+    commit("깃");
+    key("keydown", alt);
+    key("keydown", digit);
+    key("keyup", digit);
+    key("keypress", { ...character, code: "AltLeft", keyCode: 233 });
+    key("keyup", released);
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual([
+      "깃",
+      record("keydown", alt),
+      record("keydown", character) + record("keyup", character),
+      record("keyup", released),
+    ]);
+    expect(input.mock.calls.map(([, wasUserInput]) => wasUserInput)).toEqual([
+      false,
+      true,
+      false,
+    ]);
+  });
+
+  it("orders the first commit when activated before the terminal opens", () => {
+    openTerminal(true);
+    commit("깃");
+    key("keydown", space);
+    vi.runAllTimers();
+    expect(sent.mock.calls.flat()).toEqual(["깃", record("keydown", space)]);
+  });
+
+  it("discards queued records when disposed while xterm finishes the commit", () => {
+    const addon = openTerminal();
+    commit("동");
+    key("keydown", enter);
+    key("keyup", enter);
+    addon.dispose();
+    vi.runAllTimers();
+    expect(sent.mock.calls.flat()).toEqual(["동"]);
+  });
+
+  it("drops unsent keydowns on mode reset and keeps the new mode behind the commit", () => {
+    openTerminal();
+    startComposition("브");
+    vi.advanceTimersByTime(0);
+    // Queue the mode change for xterm to parse before its composition timer.
+    terminal.write("\x1b[?9001l\x1b[?9001h", () => {
+      key("keyup", space);
+      key("keydown", period);
+    });
+    endComposition("브");
+    key("keydown", space);
+    vi.runAllTimers();
+    expect(sent.mock.calls.flat()).toEqual(["브", record("keydown", period)]);
+  });
+
+  it("keeps only previously sent keys still held through a mode reset", () => {
+    openTerminal();
+    key("keydown", enter);
+    key("keydown", period);
+    commit("동");
+    key("keyup", period);
+    key("keydown", space);
+    // The program changes mode as soon as it receives the committed text.
+    terminal.onData((data) => {
+      if (data === "동") terminal.write("\x1b[?9001l\x1b[?9001h");
+    });
+    vi.runAllTimers();
+    key("keyup", space);
+    key("keyup", period);
+    key("keyup", enter);
+
+    expect(sent.mock.calls.flat()).toEqual([
+      record("keydown", enter),
+      record("keydown", period),
+      "동",
+      record("keyup", enter),
+    ]);
   });
 });
 
