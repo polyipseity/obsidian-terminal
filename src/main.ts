@@ -87,10 +87,8 @@ export class TerminalPlugin
       // The manager backs up rejected input in local storage. Give it only
       // the settings this version understands when reloading a peer's file.
       const next = Settings.fix(merged).value;
-      if (next.keymappingDefaultsVersion === undefined) {
-        // Give live terminals the complete list in a single read.
-        Settings.addKeymappingDefaults(next);
-      }
+      // Give live terminals the complete list in a single read.
+      Settings.addKeymappingDefaults(next);
       // Keep a pending Undo on identical reads. Profile key order matters
       // because it supplies the fallback for this device's profile order.
       if (

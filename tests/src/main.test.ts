@@ -660,9 +660,9 @@ describe("settings synced while the plugin is running", () => {
   });
 
   it.each([
-    ["missing", released329],
+    ["an unversioned list", released329],
     [
-      "saved as Ignore",
+      "an unversioned list with the palette keys saved as Ignore",
       fix3290({
         ...released329,
         keymappings: [
@@ -672,8 +672,10 @@ describe("settings synced while the plugin is running", () => {
         ],
       }).value,
     ],
+    ["version 0", { ...released329, keymappingDefaultsVersion: 0 }],
+    ["an invalid version", { ...released329, keymappingDefaultsVersion: "x" }],
   ] as const)(
-    "restores palette keys %s from 3.29.0 without saving",
+    "restores palette keys from %s without saving",
     async (_label, peer) => {
       const vlt = vault(Settings.DEFAULT),
         { plugin } = await start(vlt, device(local329)),
