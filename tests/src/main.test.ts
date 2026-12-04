@@ -635,6 +635,24 @@ describe("settings synced while the plugin is running", () => {
     expect(dev.local()).toEqual(before);
   });
 
+  it("adopts a peer's profile key order without saving when only the order changed", async () => {
+    const vlt = vault(Settings.DEFAULT),
+      { plugin } = await start(vlt, device(local329)),
+      write = vi.spyOn(plugin.settings, "write"),
+      saveData = vi.spyOn(plugin, "saveData").mockClear(),
+      current = plugin.settings.value,
+      profiles = Object.fromEntries(Object.entries(current.profiles).reverse());
+    vlt.data = { ...current, profiles };
+
+    await plugin.onExternalSettingsChange();
+
+    expect(Object.keys(plugin.settings.value.profiles)).toEqual(
+      Object.keys(profiles),
+    );
+    expect(write).not.toHaveBeenCalled();
+    expect(saveData).not.toHaveBeenCalled();
+  });
+
   it("applies overlapping notifications in order, including unversioned keymappings", async () => {
     const { plugin } = await start(vault(Settings.DEFAULT), device(local329)),
       firstRead = Promise.withResolvers<unknown>(),
