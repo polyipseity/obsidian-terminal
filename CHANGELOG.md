@@ -1,5 +1,13 @@
 # obsidian-terminal <!-- markdownlint-disable-file MD024 -->
 
+## 3.30.1
+
+### Patch Changes
+
+- 4b3ae9f: Text typed with an input method such as the Korean IME arrives in the order it was typed. Before, on Windows with the ConPTY backend, the Space or Enter that finishes a syllable could arrive before that syllable, so Enter sent the line without its last syllable. On every platform, Shift+Enter and other keys that a keymapping turns into text could do the same, and could add a line break to the syllable. ([GH#237](https://github.com/polyipseity/obsidian-terminal/pull/237) by [@janah01](https://github.com/janah01))
+- 1a88902: A terminal profile whose platforms setting holds a number, text or true/false no longer stops the plugin from loading. The profile gets its default platforms instead. ([GH#236](https://github.com/polyipseity/obsidian-terminal/pull/236) by [@janah01](https://github.com/janah01))
+- 76fb527: Settings changed on another device while Obsidian is open are now picked up instead of being overwritten by the next change on this device. Saving the Profiles list keeps profiles that another device added or edited. ([GH#238](https://github.com/polyipseity/obsidian-terminal/pull/238) by [@janah01](https://github.com/janah01))
+
 ## 3.30.0
 
 ### Minor Changes
