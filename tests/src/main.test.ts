@@ -453,6 +453,7 @@ async function start(
     hold,
     hotkeys,
     localMutate,
+    owner,
     palette,
     plugin,
     send,
@@ -593,6 +594,44 @@ describe("settings synced while the plugin is running", () => {
       read = vi.spyOn(plugin.settings, "read");
     await plugin.onExternalSettingsChange();
     expect(read).not.toHaveBeenCalled();
+  });
+
+  it("ignores an external read that finishes after unload", async () => {
+    const { owner, plugin } = await start(
+        vault(Settings.DEFAULT),
+        device(local329),
+      ),
+      before = plugin.settings.value,
+      pending = Promise.withResolvers<unknown>(),
+      loadData = vi
+        .spyOn(plugin, "loadData")
+        .mockClear()
+        .mockReturnValueOnce(pending.promise),
+      write = vi.spyOn(plugin.settings, "write"),
+      saveData = vi.spyOn(plugin, "saveData").mockClear(),
+      change = plugin.onExternalSettingsChange();
+    expect(loadData).toHaveBeenCalledOnce();
+    owner.unload();
+    pending.resolve({ ...before, noticeTimeout: before.noticeTimeout + 1 });
+    await change;
+
+    expect(plugin.settings.value).toEqual(before);
+    expect(write).not.toHaveBeenCalled();
+    expect(saveData).not.toHaveBeenCalled();
+  });
+
+  it("does not mutate or write settings for an identical file", async () => {
+    const vlt = vault(Settings.DEFAULT),
+      { plugin, settingsMutate } = await start(vlt, device(local329)),
+      write = vi.spyOn(plugin.settings, "write"),
+      saveData = vi.spyOn(plugin, "saveData").mockClear();
+    settingsMutate.mockClear();
+
+    await plugin.onExternalSettingsChange();
+
+    expect(settingsMutate).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    expect(saveData).not.toHaveBeenCalled();
   });
 
   it("preserves a peer's notice timeout when saving an unrelated setting", async () => {
@@ -759,9 +798,6 @@ describe("settings synced while the plugin is running", () => {
       await plugin.settings.mutate((settings) => {
         settings.noticeTimeout = 43;
       });
-      // A notification for an identical file must preserve this local Undo.
-      vlt.data = json(plugin.settings.value);
-      await plugin.onExternalSettingsChange();
       undo();
       await vi.waitFor(() => {
         expect(write).toHaveBeenCalledOnce();

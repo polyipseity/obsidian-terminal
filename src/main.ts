@@ -89,8 +89,9 @@ export class TerminalPlugin
       const next = Settings.fix(merged).value;
       // Give live terminals the complete list in a single read.
       Settings.addKeymappingDefaults(next);
-      // Keep a pending Undo on identical reads. Profile key order matters
-      // because it supplies the fallback for this device's profile order.
+      // An identical file needs no settings mutation or write. Obsidian
+      // redraws an open settings tab after this hook. Profile key order
+      // supplies the fallback for this device's profile order.
       if (
         isEqual(current, next) &&
         isEqual(Object.keys(current.profiles), Object.keys(next.profiles))
