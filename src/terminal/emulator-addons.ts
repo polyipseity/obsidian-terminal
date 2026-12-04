@@ -1948,7 +1948,9 @@ interface PendingComposition {
  * key-down record was sent, tracked by physical key, so a keydown that
  * Obsidian or a keymapping consumed sends neither. After an IME commit on
  * Windows, Win32 records and keymapping output wait for xterm to send the
- * text, then reach the PTY in keyboard event order.
+ * text, then reach the PTY in keyboard event order. A key whose mapping
+ * sends text in that window has its keydown cancelled, so the textarea adds
+ * nothing to the text.
  */
 export class CustomKeyEventHandlerAddon implements ITerminalAddon {
   readonly #disposer = new Functions({ async: false, settled: true });
@@ -2046,7 +2048,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
         }
         this.#altNumpad = "none";
         if (event.type === "keydown") {
-          return this.#fire(terminal, mapping);
+          return this.#fire(terminal, mapping, event);
         }
         // For keyup: only suppress if the action is not passthrough.
         // Passthrough should let both keydown and keyup reach xterm.
@@ -2281,12 +2283,20 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
     else write(this.#terminal);
   }
 
-  #sendMapped(terminal: Terminal, data: string): void {
+  #sendMapped(terminal: Terminal, data: string, event: KeyboardEvent): void {
     const pending = this.#pendingCompositions.at(-1);
     // With Win32 input mode off, an unmapped key reaching xterm before the timer
     // can go out with the syllable ahead of queued mappings. Real key presses arrive much later.
-    if (pending) pending.inputs.push(data);
-    else terminal.input(data);
+    if (pending) {
+      // xterm reads the committed text from the textarea when its timer runs,
+      // up to the end of the value. Cancelling the keydown suppresses its
+      // keypress and the textarea's own edit (Enter's line break, a typed
+      // character, Backspace), so only the mapped output follows the text.
+      event.preventDefault();
+      pending.inputs.push(data);
+    } else {
+      terminal.input(data);
+    }
   }
 
   #watchComposition(terminal: Terminal): void {
@@ -2397,7 +2407,11 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
    * the event should be passed through to xterm after firing the action, or
    * `false` if the event should be suppressed.
    */
-  #fire(terminal: Terminal, mapping: Settings.Keymapping): boolean {
+  #fire(
+    terminal: Terminal,
+    mapping: Settings.Keymapping,
+    event: KeyboardEvent,
+  ): boolean {
     switch (mapping.action) {
       case "ignore":
         // Suppress the event, send nothing.
@@ -2430,7 +2444,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
         break;
       case "sendEscapeSequence":
         // Send ESC (\x1b) followed by actionArg.
-        this.#sendMapped(terminal, "\x1b" + mapping.actionArg);
+        this.#sendMapped(terminal, "\x1b" + mapping.actionArg, event);
         break;
       case "sendHexCode": {
         // actionArg is space-separated hex bytes, e.g. "01 0d".
@@ -2442,7 +2456,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
           .map((n) => String.fromCharCode(n))
           .join("");
         if (chars) {
-          this.#sendMapped(terminal, chars);
+          this.#sendMapped(terminal, chars, event);
         }
         break;
       }
@@ -2454,7 +2468,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
           .replace(/\\t/g, "\t")
           .replace(/\\e/g, "\x1b")
           .replace(/\\a/g, "\x07");
-        this.#sendMapped(terminal, text);
+        this.#sendMapped(terminal, text, event);
         break;
       }
       // No default

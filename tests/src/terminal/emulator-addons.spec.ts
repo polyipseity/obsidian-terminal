@@ -2051,15 +2051,22 @@ describe("IME composition ordering under Win32 input mode", () => {
     endComposition(data);
   }
 
-  function key(type: string, init: KeyboardEventInit): void {
-    textarea.dispatchEvent(
-      new KeyboardEvent(type, { bubbles: true, cancelable: true, ...init }),
-    );
+  function key(type: string, init: KeyboardEventInit): KeyboardEvent {
+    const event = new KeyboardEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      ...init,
+    });
+    textarea.dispatchEvent(event);
+    return event;
   }
 
-  function press(init: KeyboardEventInit): void {
-    key("keydown", init);
+  /** Returns the keydown. Synthetic events skip native `<textarea>` editing,
+   * so tests check that the keydown is cancelled instead. */
+  function press(init: KeyboardEventInit): KeyboardEvent {
+    const keydown = key("keydown", init);
     key("keyup", init);
+    return keydown;
   }
 
   function record(type: "keydown" | "keyup", init: KeyboardEventInit): string {
@@ -2114,8 +2121,11 @@ describe("IME composition ordering under Win32 input mode", () => {
         isComposing: true,
       });
       endComposition("동");
-      press(shiftEnter);
+      const keydown = press(shiftEnter);
       expect(sent).not.toHaveBeenCalled();
+      // Uncancelled, the keydown lets the textarea add its own line break to
+      // the text that xterm has yet to read.
+      expect(keydown.defaultPrevented).toBe(true);
       vi.runAllTimers();
 
       expect(sent.mock.calls.flat()).toEqual(["동", "\x1b\r"]);
@@ -2157,10 +2167,13 @@ describe("IME composition ordering under Win32 input mode", () => {
     });
     const input = vi.spyOn(terminal, "input");
     commit("동");
-    press({ code: "F1", key: "F1", keyCode: 112 });
+    const f1 = press({ code: "F1", key: "F1", keyCode: 112 });
     press(space);
-    press({ code: "F2", key: "F2", keyCode: 113 });
+    const f2 = press({ code: "F2", key: "F2", keyCode: 113 });
     vi.runAllTimers();
+
+    expect(f1.defaultPrevented).toBe(true);
+    expect(f2.defaultPrevented).toBe(true);
 
     expect(sent.mock.calls.flat()).toEqual([
       "동",
@@ -2212,8 +2225,9 @@ describe("IME composition ordering under Win32 input mode", () => {
 
   it("sends Shift+Enter synchronously when no commit is pending", () => {
     openTerminal();
-    key("keydown", shiftEnter);
+    const keydown = key("keydown", shiftEnter);
     expect(sent.mock.calls.flat()).toEqual(["\x1b\r"]);
+    expect(keydown.defaultPrevented).toBe(false);
   });
 
   it("sends both key records synchronously when no commit is pending", () => {
