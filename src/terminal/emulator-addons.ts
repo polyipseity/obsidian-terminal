@@ -1891,21 +1891,21 @@ export namespace RightClickActionAddon {
   export type Action = (typeof ACTIONS)[number];
 }
 
+/** Key output waiting for xterm to send the text of one IME commit. */
 interface PendingComposition {
   readonly timer: number;
-  /** Mapped strings and Win32 record callbacks in event order. Mode reset keeps only the strings. */
+  /** Keymapping and Option passthrough strings, plus Win32 record callbacks,
+   * in event order. A Win32 mode reset keeps only the strings. */
   inputs: (string | ((target: Terminal | null) => void))[];
 }
 
 /**
  * Unified custom key event handler addon that consolidates all key interception.
  *
- * The pipeline (in priority order):
+ * Events fired during IME composition pass through to the input method.
+ * Other events follow this pipeline (in priority order):
  *
- * 1. **IME guard** — events fired during IME composition are passed through
- *    unchanged so the input method can operate unimpeded.
- *
- * 2. **Keymappings** — the user-defined (and built-in default) ordered list
+ * 1. **Keymappings** — the user-defined (and built-in default) ordered list
  *    from `Settings.keymappings` is checked; the first match wins:
  *    - `"ignore"` — suppress the event, send nothing.
  *    - `"passthrough"` — yield to xterm.js as if no mapping matched; useful
@@ -1915,6 +1915,8 @@ interface PendingComposition {
  *      configured output and suppress the event.
  *    Each mapping can be restricted to a specific platform via its `platform`
  *    field; `null` means all platforms.
+ *
+ * 2. **Win32 input mode** — when active, encode unmatched keys for ConPTY.
  *
  * 3. **macOS Option key passthrough** (enabled by `isPassthroughEnabled`):
  *    xterm.js issue #2831 — when `macOptionIsMeta` is `false`, xterm still
@@ -1930,9 +1932,14 @@ interface PendingComposition {
  *    - All other Option+key (Enter, function keys, arrows not covered by a
  *      mapping, etc.) → passed through to xterm unchanged.
  *
- * Between stages 2 and 3, ConPTY terminals can activate Win32 input mode with
- * `DECSET 9001`. The mode handlers are registered on Windows and honoured only
- * while the effective backend is ConPTY: `supportsWin32InputMode` is asked
+ * On every platform, the addon waits for xterm to send a pending IME commit,
+ * then sends its own key output to the PTY in event order. When a mapping or
+ * Option passthrough queues text, cancelling the keydown keeps the textarea
+ * from adding its own character or line break to the commit.
+ *
+ * ConPTY terminals can activate Win32 input mode with `DECSET 9001`. The
+ * mode handlers are registered on Windows and honoured only while the
+ * effective backend is ConPTY: `supportsWin32InputMode` is asked
  * when the mode is requested, because a ConHost fallback is known only after
  * the terminal opened. While active, unmatched keydown and keyup events use
  * Win32 `KEY_EVENT_RECORD` sequences. Dead keys are the exception: the browser
@@ -1946,11 +1953,7 @@ interface PendingComposition {
  * starts an IME composition (`isImeKeyEvent`) and the clipboard chords
  * (`isWin32ClipboardChord`). A key-up record is sent only for a key whose
  * key-down record was sent, tracked by physical key, so a keydown that
- * Obsidian or a keymapping consumed sends neither. After an IME commit on
- * Windows, Win32 records and keymapping output wait for xterm to send the
- * text, then reach the PTY in keyboard event order. A key whose mapping
- * sends text in that window has its keydown cancelled, so the textarea adds
- * nothing to the text.
+ * Obsidian or a keymapping consumed sends neither.
  */
 export class CustomKeyEventHandlerAddon implements ITerminalAddon {
   readonly #disposer = new Functions({ async: false, settled: true });
@@ -1989,8 +1992,8 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
   public activate(terminal: Terminal): void {
     this.#terminal = terminal;
     terminal.attachCustomKeyEventHandler((event) => this.#handleEvent(event));
+    this.#watchComposition(terminal);
     if (this.currentPlatform === "win32") {
-      this.#watchComposition(terminal);
       this.#registerWin32InputModeHandlers(terminal);
     }
   }
@@ -2093,7 +2096,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
     // Both keydown and keyup are suppressed to avoid duplicate output.
     if (event.key.length === 1) {
       if (event.type === "keydown") {
-        terminal.input(event.key);
+        this.#sendKeyText(terminal, event.key, event);
       }
       return false;
     }
@@ -2283,15 +2286,15 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
     else write(this.#terminal);
   }
 
-  #sendMapped(terminal: Terminal, data: string, event: KeyboardEvent): void {
+  #sendKeyText(terminal: Terminal, data: string, event: KeyboardEvent): void {
     const pending = this.#pendingCompositions.at(-1);
-    // With Win32 input mode off, an unmapped key reaching xterm before the timer
-    // can go out with the syllable ahead of queued mappings. Real key presses arrive much later.
+    // A key handled by xterm before the timer can go out with the syllable
+    // ahead of queued input.
     if (pending) {
       // xterm reads the committed text from the textarea when its timer runs,
       // up to the end of the value. Cancelling the keydown suppresses its
       // keypress and the textarea's own edit (Enter's line break, a typed
-      // character, Backspace), so only the mapped output follows the text.
+      // character, Backspace), so only the queued output follows the text.
       event.preventDefault();
       pending.inputs.push(data);
     } else {
@@ -2316,8 +2319,10 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
 
     const onEnd = (): void => {
       // xterm's compositionend listener registered its zero-delay timer first.
+      // An empty compositionend can still be followed by committed text.
       // A new compositionstart can precede both timers and leaves both intact.
-      // If two commits precede xterm's first timer, it sends both texts together before the intervening records.
+      // If two commits precede xterm's first timer, it sends both texts
+      // together before the intervening queued input.
       const pending: PendingComposition = {
         inputs: [],
         timer: self.setTimeout(() => {
@@ -2444,7 +2449,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
         break;
       case "sendEscapeSequence":
         // Send ESC (\x1b) followed by actionArg.
-        this.#sendMapped(terminal, "\x1b" + mapping.actionArg, event);
+        this.#sendKeyText(terminal, "\x1b" + mapping.actionArg, event);
         break;
       case "sendHexCode": {
         // actionArg is space-separated hex bytes, e.g. "01 0d".
@@ -2456,7 +2461,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
           .map((n) => String.fromCharCode(n))
           .join("");
         if (chars) {
-          this.#sendMapped(terminal, chars, event);
+          this.#sendKeyText(terminal, chars, event);
         }
         break;
       }
@@ -2468,7 +2473,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
           .replace(/\\t/g, "\t")
           .replace(/\\e/g, "\x1b")
           .replace(/\\a/g, "\x07");
-        this.#sendMapped(terminal, text, event);
+        this.#sendKeyText(terminal, text, event);
         break;
       }
       // No default

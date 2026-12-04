@@ -2402,6 +2402,230 @@ describe("IME composition ordering under Win32 input mode", () => {
   });
 });
 
+describe("IME composition ordering on Linux and macOS", () => {
+  const enter = { code: "Enter", key: "Enter", keyCode: 13 },
+    shiftEnter = { ...enter, shiftKey: true },
+    optionA = { altKey: true, code: "KeyA", key: "å", keyCode: 65 },
+    sent = vi.fn<(data: string) => void>();
+  let host: HTMLElement;
+  let terminal: Terminal;
+  let textarea: HTMLTextAreaElement;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    host = document.body.appendChild(document.createElement("div"));
+    terminal = new Terminal();
+    sent.mockClear();
+    terminal.onData(sent);
+  });
+
+  afterEach(() => {
+    terminal.dispose();
+    host.remove();
+    vi.useRealTimers();
+  });
+
+  function openTerminal(
+    platform: string,
+    {
+      activateBeforeOpen = false,
+      optionPassthrough = false,
+    }: {
+      readonly activateBeforeOpen?: boolean;
+      readonly optionPassthrough?: boolean;
+    } = {},
+  ): CustomKeyEventHandlerAddon {
+    const addon = new CustomKeyEventHandlerAddon(
+      platform,
+      () => Settings.DEFAULT.keymappings,
+      () => optionPassthrough,
+      () => false,
+    );
+    if (!activateBeforeOpen) terminal.open(host);
+    terminal.loadAddon(addon);
+    if (activateBeforeOpen) terminal.open(host);
+    if (!terminal.textarea) throw new Error("Missing xterm helper textarea");
+    textarea = terminal.textarea;
+    return addon;
+  }
+
+  function key(
+    type: "keydown" | "keyup",
+    init: KeyboardEventInit,
+  ): KeyboardEvent {
+    const event = new KeyboardEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      ...init,
+    });
+    textarea.dispatchEvent(event);
+    return event;
+  }
+
+  function composition(type: string, data = ""): void {
+    textarea.dispatchEvent(new CompositionEvent(type, { bubbles: true, data }));
+  }
+
+  // Synthetic events don't edit happy-dom's textarea. Apply each IME edit
+  // between beforeinput and input. A cancelled Shift+Enter keydown tells us
+  // the browser would suppress its own line break.
+  function edit(value: string, init: InputEventInit): void {
+    const event = { bubbles: true, composed: true, ...init };
+    textarea.dispatchEvent(
+      new InputEvent("beforeinput", { ...event, cancelable: true }),
+    );
+    textarea.value = value;
+    textarea.dispatchEvent(new InputEvent("input", event));
+  }
+
+  function startComposition(...updates: readonly string[]): void {
+    composition("compositionstart");
+    for (const data of updates) {
+      composition("compositionupdate", data);
+      edit(data, {
+        data,
+        inputType: "insertCompositionText",
+        isComposing: true,
+      });
+    }
+    // Let xterm record the composed range before the commit gesture.
+    vi.advanceTimersByTime(0);
+  }
+
+  function composingEnter(
+    keyName: "Enter" | "Process",
+    shiftKey: boolean,
+  ): void {
+    key("keydown", {
+      code: "Enter",
+      key: keyName,
+      keyCode: 229,
+      isComposing: true,
+      shiftKey,
+    });
+  }
+
+  const traces = [
+    {
+      ime: "native Wayland",
+      platform: "linux",
+      finish(shiftKey: boolean): void {
+        if (shiftKey) {
+          key("keydown", {
+            code: "ShiftLeft",
+            key: "Shift",
+            keyCode: 16,
+            isComposing: true,
+            shiftKey,
+          });
+        }
+        composition("compositionupdate", "동");
+        composition("compositionend", "동");
+      },
+    },
+    {
+      ime: "XWayland with GTK IBus",
+      platform: "linux",
+      finish(shiftKey: boolean): void {
+        composingEnter("Process", shiftKey);
+        composition("compositionupdate", "");
+        edit("", {
+          data: null,
+          inputType: "deleteContentBackward",
+          isComposing: true,
+        });
+        composition("compositionend", "");
+        edit("동", { data: "동", inputType: "insertText", isComposing: false });
+      },
+    },
+    {
+      ime: "macOS",
+      platform: "darwin",
+      finish(shiftKey: boolean): void {
+        composingEnter("Enter", shiftKey);
+        composition("compositionend", "동");
+        key("keyup", enter);
+      },
+    },
+  ];
+
+  it.each(traces)("sends 동 before mapped Shift+Enter on $ime", (trace) => {
+    openTerminal(trace.platform);
+    startComposition("ㄷ", "도", "동");
+    trace.finish(true);
+    const keydown = key("keydown", shiftEnter);
+    expect(keydown.defaultPrevented).toBe(true);
+    key("keyup", shiftEnter);
+    expect(sent).not.toHaveBeenCalled();
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual(["동", "\x1b\r"]);
+  });
+
+  it.each(traces)("sends 동 before plain Enter on $ime", (trace) => {
+    openTerminal(trace.platform);
+    startComposition("ㄷ", "도", "동");
+    trace.finish(false);
+    key("keydown", enter);
+    key("keyup", enter);
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual(["동", "\r"]);
+  });
+
+  it.each(["linux", "darwin"])(
+    "sends idle Shift+Enter synchronously on %s",
+    (platform) => {
+      openTerminal(platform);
+      const keydown = key("keydown", shiftEnter);
+      expect(sent.mock.calls.flat()).toEqual(["\x1b\r"]);
+      expect(keydown.defaultPrevented).toBe(false);
+    },
+  );
+
+  it("sends 가 before the Option+a passthrough character on macOS", () => {
+    openTerminal("darwin", { optionPassthrough: true });
+    startComposition("ㄱ", "가");
+    composition("compositionend", "가");
+    const keydown = key("keydown", optionA);
+    expect(keydown.defaultPrevented).toBe(true);
+    key("keyup", optionA);
+    expect(sent).not.toHaveBeenCalled();
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual(["가", "å"]);
+  });
+
+  it("sends idle Option+a synchronously on macOS with passthrough enabled", () => {
+    openTerminal("darwin", { optionPassthrough: true });
+    const keydown = key("keydown", optionA);
+    expect(sent.mock.calls.flat()).toEqual(["å"]);
+    expect(keydown.defaultPrevented).toBe(false);
+  });
+
+  it("discards queued Shift+Enter when disposed before the Linux commit is sent", () => {
+    const addon = openTerminal("linux");
+    startComposition("동");
+    composition("compositionend", "동");
+    key("keydown", shiftEnter);
+    addon.dispose();
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual(["동"]);
+  });
+
+  it("orders the first Linux commit when the addon loads before open", () => {
+    openTerminal("linux", { activateBeforeOpen: true });
+    startComposition("동");
+    composition("compositionend", "동");
+    const keydown = key("keydown", shiftEnter);
+    expect(keydown.defaultPrevented).toBe(true);
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual(["동", "\x1b\r"]);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // DragAndDropAddon
 // ---------------------------------------------------------------------------
