@@ -31,7 +31,7 @@ import type {
   IWindowsPty,
 } from "@xterm/xterm";
 import { omitBy } from "es-toolkit/object";
-import { isNil } from "es-toolkit/predicate";
+import { isNil, isPlainObject } from "es-toolkit/predicate";
 import type {
   DeepReadonly,
   DeepRequired,
@@ -1041,6 +1041,10 @@ export namespace Settings {
           from: Unchecked<V>,
           set: Vs,
         ): Platforms<Vs[number]> => {
+          // Both callers pass {} for a missing field or an explicit null.
+          if (unc["platforms"] === null || !isPlainObject(from)) {
+            return { ...defaults };
+          }
           const ret2: Partial<Record<Vs[number], boolean>> = {};
           for (const platform0 of set) {
             const platform: Vs[number] = platform0;
