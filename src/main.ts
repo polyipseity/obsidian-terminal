@@ -8,7 +8,8 @@ import {
   createI18n,
   semVerString,
 } from "@polyipseity/obsidian-plugin-library";
-import { isNil } from "es-toolkit/predicate";
+import AsyncLock from "async-lock";
+import { isEqual, isNil, isPlainObject } from "es-toolkit/predicate";
 import { type App, Plugin, type PluginManifest } from "obsidian";
 import { PluginLocales } from "../assets/locales.js";
 import { loadDocumentations } from "./documentations.js";
@@ -18,7 +19,7 @@ import { EarlyPatchManager, loadPatch } from "./patch.js";
 import { migrateProfileChoice } from "./profile-choice.js";
 import { LocalSettings, Settings } from "./settings-data.js";
 import { TerminalSettingsManager } from "./settings-manager.js";
-import { loadSettings } from "./settings.js";
+import { type SettingTab, loadSettings } from "./settings.js";
 import { loadTerminal } from "./terminal/load.js";
 import { DeveloperConsolePseudoterminal } from "./terminal/pseudoterminal.js";
 
@@ -35,6 +36,8 @@ export class TerminalPlugin
 
   public readonly earlyPatch;
   public readonly statusBarHider = new StatusBarHider(this);
+  #externalSettingsReads?: AsyncLock;
+  #settingTab?: SettingTab;
 
   public constructor(app: App, manifest: PluginManifest) {
     const earlyPatch = new EarlyPatchManager(app, { maxHistory: MAX_HISTORY });
@@ -65,6 +68,39 @@ export class TerminalPlugin
           lng: PluginLocales.DEFAULT_LANGUAGE,
         })
       : this.language.value.t("name");
+  }
+
+  public override async onExternalSettingsChange(): Promise<void> {
+    const reads = this.#externalSettingsReads;
+    await reads?.acquire("read", async () => {
+      const data: unknown = await this.loadData();
+      if (reads !== this.#externalSettingsReads || !isPlainObject(data)) return;
+      const current = this.settings.value,
+        merged = { ...current, ...data };
+      // Older devices store the keymappings without their defaults version.
+      if (
+        Object.hasOwn(data, "keymappings") &&
+        !Object.hasOwn(data, "keymappingDefaultsVersion")
+      ) {
+        delete merged.keymappingDefaultsVersion;
+      }
+      // The manager backs up rejected input in local storage. Give it only
+      // the settings this version understands when reloading a peer's file.
+      const next = Settings.fix(merged).value;
+      // Give live terminals the complete list in a single read.
+      Settings.addKeymappingDefaults(next);
+      // An identical file needs no settings mutation or write. Obsidian
+      // redraws an open settings tab after this hook. Profile key order
+      // supplies the fallback for this device's profile order.
+      if (
+        isEqual(current, next) &&
+        isEqual(Object.keys(current.profiles), Object.keys(next.profiles))
+      ) {
+        return;
+      }
+      await this.settings.read(() => next);
+      this.#settingTab?.refreshAfterExternalChange();
+    });
   }
 
   public override onload(): void {
@@ -120,7 +156,10 @@ export class TerminalPlugin
           loadIcons(this);
         }),
         Promise.resolve().then(() => {
-          loadSettings(this, loadDocumentations(this, isNil(loaded)));
+          this.#settingTab = loadSettings(
+            this,
+            loadDocumentations(this, isNil(loaded)),
+          );
         }),
         Promise.resolve().then(() => {
           loadTerminal(this);
@@ -137,6 +176,11 @@ export class TerminalPlugin
           statusBarHider.hide(() => settings.value.hideStatusBar === "always");
         }),
       ]);
+      this.#externalSettingsReads = new AsyncLock();
+      this.register(() => {
+        this.#externalSettingsReads = undefined;
+        this.#settingTab = undefined;
+      });
     })().catch((error: unknown) => {
       self.console.error(error);
     });

@@ -2142,6 +2142,43 @@ describe("default profile after profile list edits", () => {
     }
   });
 
+  it("uses the last submitted list for later edits in the same modal", async () => {
+    const { context, edit, tab, write } = await drawProfiles(custom);
+    try {
+      const { data, send } = edit(),
+        entries: Settings.Profile.Entry[] = [
+          ...data.entries,
+          ["added", custom.profiles.other],
+        ];
+      // The list can send its next edit while the first is still saving.
+      await Promise.all([
+        send({ ...data, entries }),
+        send({ ...data, entries: [...entries].reverse() }),
+      ]);
+      expect(context.localSettings.value.profileOrder).toEqual([
+        "added",
+        "other",
+        "mine",
+      ]);
+      await context.settings.mutate((settings) => {
+        settings.profiles["added"] = cloneAsWritable({
+          ...custom.profiles.other,
+          name: "Peer edit",
+        });
+      });
+      await send({ ...data, entries });
+      expect(context.settings.value.profiles["added"]?.name).toBe("Peer edit");
+      expect(write).toHaveBeenCalledOnce();
+      await send(data);
+      expect(Object.keys(context.settings.value.profiles)).toEqual([
+        "mine",
+        "other",
+      ]);
+    } finally {
+      tab.dispose();
+    }
+  });
+
   it("clears the default profile when Reset removes it", async () => {
     const { context, nextStart, reset, tab } = await drawProfiles(custom);
     try {
@@ -3025,6 +3062,31 @@ describe("program status row", () => {
       });
       tab.update();
       expect(dropdown.getValue()).toBe("still");
+    } finally {
+      tab.dispose();
+    }
+  });
+
+  it("refreshes the displayed controls on external changes only while the tab is open", async () => {
+    const { context, dropdown, tab } = await drawSettingsTab("none"),
+      setValue = vi.spyOn(dropdown, "setValue");
+    try {
+      tab.display();
+      await context.settings.mutate((settings) => {
+        settings.tabStatus = "still";
+      });
+      tab.refreshAfterExternalChange();
+      expect(dropdown.getValue()).toBe("still");
+
+      tab.hide();
+      await context.settings.mutate((settings) => {
+        settings.tabStatus = "animated";
+      });
+      setValue.mockClear();
+      tab.refreshAfterExternalChange();
+      expect(setValue).not.toHaveBeenCalled();
+      tab.display();
+      expect(dropdown.getValue()).toBe("animated");
     } finally {
       tab.dispose();
     }

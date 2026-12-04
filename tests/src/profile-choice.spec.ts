@@ -496,6 +496,73 @@ describe("this device's default profile and order", () => {
 });
 
 describe("saving the profile list", () => {
+  it("only saves the local order when a peer renamed, added and deleted profiles", async () => {
+    const snapshot = synced.profiles,
+      current = {
+        pwsh: { ...snapshot.pwsh, name: "Peer rename" },
+        zsh: snapshot.zsh,
+        fish: { ...integrated, name: "Peer addition" },
+      },
+      { context, writeSettings } = await deviceContext(
+        { defaultProfile: "fish", profiles: current },
+        released3290,
+      );
+    await saveProfileList(
+      context,
+      {
+        defaultProfile: null,
+        entries: Object.entries(snapshot).reverse(),
+      },
+      snapshot,
+    );
+
+    expect(writeSettings).not.toHaveBeenCalled();
+    expect(context.settings.value.profiles).toEqual(current);
+    expect(context.settings.value.defaultProfile).toBe("fish");
+    expect(deviceProfileEntries(context).map(([id]) => id)).toEqual([
+      "zsh",
+      "pwsh",
+      "fish",
+    ]);
+  });
+
+  it("applies list edits and deletions over peer changes and appends local additions", async () => {
+    const snapshot = synced.profiles,
+      current = {
+        pwsh: { ...snapshot.pwsh, name: "Peer rename" },
+        zsh: { ...snapshot.zsh, name: "Peer default" },
+        fish: { ...integrated, name: "Peer addition" },
+      },
+      renamed = { ...snapshot.pwsh, name: "Local rename" },
+      restored = { ...snapshot.bash, name: "Edited after peer deletion" },
+      added = { ...integrated, name: "Local addition" },
+      { context, writeSettings } = await deviceContext(
+        { defaultProfile: "zsh", profiles: current },
+        released3290,
+      );
+    await saveProfileList(
+      context,
+      {
+        defaultProfile: null,
+        entries: [
+          ["local", added],
+          ["pwsh", renamed],
+          ["bash", restored],
+        ],
+      },
+      snapshot,
+    );
+
+    expect(writeSettings).toHaveBeenCalledOnce();
+    expect(Object.entries(context.settings.value.profiles)).toEqual([
+      ["pwsh", renamed],
+      ["fish", current.fish],
+      ["local", added],
+      ["bash", restored],
+    ]);
+    expect(context.settings.value.defaultProfile).toBeNull();
+  });
+
   it("keeps a profile stored under the id __proto__ as a profile", async () => {
     const stored = JSON.parse(
         `{"a":${JSON.stringify(integrated)},"__proto__":${JSON.stringify(integrated)}}`,
