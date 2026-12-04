@@ -1891,15 +1891,21 @@ export namespace RightClickActionAddon {
   export type Action = (typeof ACTIONS)[number];
 }
 
+/** Key output waiting for xterm to send the text of one IME commit. */
+interface PendingComposition {
+  readonly timer: number;
+  /** Keymapping and Option passthrough strings, plus Win32 record callbacks,
+   * in event order. A Win32 mode reset keeps only the strings. */
+  inputs: (string | ((target: Terminal | null) => void))[];
+}
+
 /**
  * Unified custom key event handler addon that consolidates all key interception.
  *
- * The pipeline (in priority order):
+ * Events fired during IME composition pass through to the input method.
+ * Other events follow this pipeline (in priority order):
  *
- * 1. **IME guard** — events fired during IME composition are passed through
- *    unchanged so the input method can operate unimpeded.
- *
- * 2. **Keymappings** — the user-defined (and built-in default) ordered list
+ * 1. **Keymappings** — the user-defined (and built-in default) ordered list
  *    from `Settings.keymappings` is checked; the first match wins:
  *    - `"ignore"` — suppress the event, send nothing.
  *    - `"passthrough"` — yield to xterm.js as if no mapping matched; useful
@@ -1909,6 +1915,8 @@ export namespace RightClickActionAddon {
  *      configured output and suppress the event.
  *    Each mapping can be restricted to a specific platform via its `platform`
  *    field; `null` means all platforms.
+ *
+ * 2. **Win32 input mode** — when active, encode unmatched keys for ConPTY.
  *
  * 3. **macOS Option key passthrough** (enabled by `isPassthroughEnabled`):
  *    xterm.js issue #2831 — when `macOptionIsMeta` is `false`, xterm still
@@ -1924,9 +1932,14 @@ export namespace RightClickActionAddon {
  *    - All other Option+key (Enter, function keys, arrows not covered by a
  *      mapping, etc.) → passed through to xterm unchanged.
  *
- * Between stages 2 and 3, ConPTY terminals can activate Win32 input mode with
- * `DECSET 9001`. The mode handlers are registered on Windows and honoured only
- * while the effective backend is ConPTY: `supportsWin32InputMode` is asked
+ * On every platform, the addon waits for xterm to send a pending IME commit,
+ * then sends its own key output to the PTY in event order. When a mapping or
+ * Option passthrough queues text, cancelling the keydown keeps the textarea
+ * from adding its own character or line break to the commit.
+ *
+ * ConPTY terminals can activate Win32 input mode with `DECSET 9001`. The
+ * mode handlers are registered on Windows and honoured only while the
+ * effective backend is ConPTY: `supportsWin32InputMode` is asked
  * when the mode is requested, because a ConHost fallback is known only after
  * the terminal opened. While active, unmatched keydown and keyup events use
  * Win32 `KEY_EVENT_RECORD` sequences. Dead keys are the exception: the browser
@@ -1967,6 +1980,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
    * key held through `DECRST 9001` and `DECSET 9001` keeps its entry; a
    * keyup while the mode is off removes it. Only disposal clears it. */
   readonly #win32SentKeyDowns = new Set<string>();
+  readonly #pendingCompositions: PendingComposition[] = [];
 
   public constructor(
     protected readonly currentPlatform: string,
@@ -1978,6 +1992,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
   public activate(terminal: Terminal): void {
     this.#terminal = terminal;
     terminal.attachCustomKeyEventHandler((event) => this.#handleEvent(event));
+    this.#watchComposition(terminal);
     if (this.currentPlatform === "win32") {
       this.#registerWin32InputModeHandlers(terminal);
     }
@@ -1985,8 +2000,14 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
 
   public dispose(): void {
     this.#disposer.call();
+    this.#disposer.length = 0;
     this.#terminal = null;
     this.#win32InputMode = null;
+    for (const { inputs, timer } of this.#pendingCompositions) {
+      self.clearTimeout(timer);
+      inputs.length = 0;
+    }
+    this.#pendingCompositions.length = 0;
     this.#resetWin32InputMode();
     this.#win32SentKeyDowns.clear();
   }
@@ -2030,7 +2051,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
         }
         this.#altNumpad = "none";
         if (event.type === "keydown") {
-          return this.#fire(terminal, mapping);
+          return this.#fire(terminal, mapping, event);
         }
         // For keyup: only suppress if the action is not passthrough.
         // Passthrough should let both keydown and keyup reach xterm.
@@ -2044,7 +2065,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
 
     // --- Stage 2: Windows ConPTY Win32 input mode ---
     if (this.#win32InputModeActive && this.#win32InputMode) {
-      return this.#encodeWin32(terminal, this.#win32InputMode, event);
+      return this.#encodeWin32(this.#win32InputMode, event);
     }
 
     // --- Stage 3: macOS Option key passthrough ---
@@ -2075,7 +2096,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
     // Both keydown and keyup are suppressed to avoid duplicate output.
     if (event.key.length === 1) {
       if (event.type === "keydown") {
-        terminal.input(event.key);
+        this.#sendKeyText(terminal, event.key, event);
       }
       return false;
     }
@@ -2094,14 +2115,10 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
    * keydown record, with the deferred keydown's virtual key. Alt+Numpad also
    * leaves its keydowns to the browser, but replaces the digits with one
    * synthetic character down/up pair once the OS supplies the character. A
-   * keyup is encoded only if its key's keydown record was sent; otherwise it
-   * is still cancelled, but sends nothing.
+   * keyup reaches the terminal only if its key's keydown record was sent.
+   * The event is cancelled either way.
    */
-  #encodeWin32(
-    terminal: Terminal,
-    mode: Win32InputMode,
-    event: KeyboardEvent,
-  ): boolean {
+  #encodeWin32(mode: Win32InputMode, event: KeyboardEvent): boolean {
     const { type } = event,
       virtualKey = mode.virtualKey(event),
       isAltRelease =
@@ -2199,18 +2216,12 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
             type,
           }
         : event;
-      const keyId = win32KeyId(event, virtualKey);
-      if (type === "keydown") {
-        this.#win32SentKeyDowns.add(keyId);
-      }
-      // No key-up without its key-down: Obsidian, a keymapping or another
-      // element may have taken the keydown. The keyup is cancelled either way.
-      if (type === "keydown" || this.#win32SentKeyDowns.delete(keyId)) {
-        terminal.input(
-          mode.encode(keyEvent, type === "keydown"),
-          !isAltRelease && !isWin32ModifierKeyOnlyEvent(event),
-        );
-      }
+      this.#sendWin32(
+        mode.encode(keyEvent, type === "keydown"),
+        !isAltRelease && !isWin32ModifierKeyOnlyEvent(event),
+        win32KeyId(event, virtualKey),
+        type === "keydown",
+      );
     } else if (
       type === "keypress" &&
       (this.#altNumpad === "composing" || this.#altNumpad === "released") &&
@@ -2231,7 +2242,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
         shiftKey: false,
         type: "keypress",
       };
-      terminal.input(
+      this.#sendWin32(
         mode.encode(character, true) + mode.encode(character, false),
         true,
       );
@@ -2239,8 +2250,11 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
       // Only a deferred keydown still produces keypresses, one per composed
       // character (`'` then `q` yields two on US-International). The record
       // stands for the deferred keydown, so that key's keyup balances it.
-      this.#win32SentKeyDowns.add(this.#deadKeyId);
-      terminal.input(mode.encode(event, true, this.#deadKeyVirtualKey), true);
+      this.#sendWin32(
+        mode.encode(event, true, this.#deadKeyVirtualKey),
+        true,
+        this.#deadKeyId,
+      );
     }
     // A cancelled keydown produces no keypress, and a cancelled keypress
     // inserts nothing, so xterm.js sends no duplicate legacy input.
@@ -2249,6 +2263,85 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
     }
     event.stopPropagation();
     return false;
+  }
+
+  #sendWin32(
+    data: string,
+    wasUserInput: boolean,
+    keyId?: string,
+    keyDown = true,
+  ): void {
+    const write = (target: Terminal | null): void => {
+      if (keyId !== undefined) {
+        if (keyDown) {
+          if (target) this.#win32SentKeyDowns.add(keyId);
+        } else if (!this.#win32SentKeyDowns.delete(keyId)) {
+          return;
+        }
+      }
+      target?.input(data, wasUserInput);
+    };
+    const pending = this.#pendingCompositions.at(-1);
+    if (pending) pending.inputs.push(write);
+    else write(this.#terminal);
+  }
+
+  #sendKeyText(terminal: Terminal, data: string, event: KeyboardEvent): void {
+    const pending = this.#pendingCompositions.at(-1);
+    // A key handled by xterm before the timer can go out with the syllable
+    // ahead of queued input.
+    if (pending) {
+      // xterm reads the committed text from the textarea when its timer runs,
+      // up to the end of the value. Cancelling the keydown suppresses its
+      // keypress and the textarea's own edit (Enter's line break, a typed
+      // character, Backspace), so only the queued output follows the text.
+      event.preventDefault();
+      pending.inputs.push(data);
+    } else {
+      terminal.input(data);
+    }
+  }
+
+  #watchComposition(terminal: Terminal): void {
+    const { textarea } = terminal;
+    if (!textarea) {
+      // open() creates the textarea and installs xterm's composition listeners.
+      const restore = around(terminal, {
+        open: (open) => (parent) => {
+          open.call(terminal, parent);
+          restore();
+          this.#watchComposition(terminal);
+        },
+      });
+      this.#disposer.push(restore);
+      return;
+    }
+
+    const onEnd = (): void => {
+      // xterm's compositionend listener registered its zero-delay timer first.
+      // An empty compositionend can still be followed by committed text.
+      // A new compositionstart can precede both timers and leaves both intact.
+      // If two commits precede xterm's first timer, it sends both texts
+      // together before the intervening queued input.
+      const pending: PendingComposition = {
+        inputs: [],
+        timer: self.setTimeout(() => {
+          while (pending.inputs.length) {
+            const input = pending.inputs.shift();
+            if (typeof input === "string") terminal.input(input);
+            else input?.(terminal);
+          }
+          if (this.#pendingCompositions[0] === pending) {
+            this.#pendingCompositions.shift();
+          }
+        }, 0),
+      };
+      this.#pendingCompositions.push(pending);
+    };
+    textarea.addEventListener("compositionend", onEnd);
+    this.#disposer.push(() => {
+      textarea.removeEventListener("compositionend", onEnd);
+    });
   }
 
   #registerWin32InputModeHandlers(terminal: Terminal): void {
@@ -2288,6 +2381,16 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
 
   #resetWin32InputMode(): void {
     this.#win32InputModeActive = false;
+    // Drop unsent records, including their keydowns. A queued keyup still
+    // releases a previously sent key. A new DECSET can use the same pending
+    // composition, so its timer stays until xterm has delivered the text.
+    for (const pending of this.#pendingCompositions) {
+      pending.inputs = pending.inputs.filter((input) => {
+        if (typeof input === "string") return true;
+        input(null);
+        return false;
+      });
+    }
     this.#deadKey = "none";
     this.#deadKeyVirtualKey = 0;
     this.#deadKeyId = "";
@@ -2309,7 +2412,11 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
    * the event should be passed through to xterm after firing the action, or
    * `false` if the event should be suppressed.
    */
-  #fire(terminal: Terminal, mapping: Settings.Keymapping): boolean {
+  #fire(
+    terminal: Terminal,
+    mapping: Settings.Keymapping,
+    event: KeyboardEvent,
+  ): boolean {
     switch (mapping.action) {
       case "ignore":
         // Suppress the event, send nothing.
@@ -2342,7 +2449,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
         break;
       case "sendEscapeSequence":
         // Send ESC (\x1b) followed by actionArg.
-        terminal.input("\x1b" + mapping.actionArg);
+        this.#sendKeyText(terminal, "\x1b" + mapping.actionArg, event);
         break;
       case "sendHexCode": {
         // actionArg is space-separated hex bytes, e.g. "01 0d".
@@ -2354,7 +2461,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
           .map((n) => String.fromCharCode(n))
           .join("");
         if (chars) {
-          terminal.input(chars);
+          this.#sendKeyText(terminal, chars, event);
         }
         break;
       }
@@ -2366,7 +2473,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
           .replace(/\\t/g, "\t")
           .replace(/\\e/g, "\x1b")
           .replace(/\\a/g, "\x07");
-        terminal.input(text);
+        this.#sendKeyText(terminal, text, event);
         break;
       }
       // No default
