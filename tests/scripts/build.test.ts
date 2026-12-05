@@ -1,8 +1,12 @@
 // @vitest-environment node
 
+import type { BuildOptions } from "esbuild";
 import fs from "node:fs/promises";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import semver from "semver";
 import * as v from "valibot";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -133,6 +137,93 @@ describe("scripts/build.mjs", () => {
     expect(watch).toHaveBeenCalled();
 
     process.argv.splice(2, 1);
+  });
+
+  it("configures esbuild to reject undefined imports", async () => {
+    const project = await fs.mkdtemp(path.join(os.tmpdir(), "build-proj-"));
+    await setupProject(project);
+    process.chdir(project);
+    process.argv[2] = "dev";
+
+    const context = vi.fn().mockResolvedValue({ watch: vi.fn() });
+    vi.doMock("esbuild", () => ({
+      analyzeMetafile: vi.fn(),
+      formatMessages: vi.fn(),
+      context,
+    }));
+
+    // Import after setting the mock so the script uses this context.
+    await import("../../scripts/build.mjs");
+
+    expect(context).toHaveBeenCalledWith(
+      expect.objectContaining({
+        logOverride: { "import-is-undefined": "error" },
+      }),
+    );
+  });
+
+  it("promotes esbuild's undefined import warning to a build error", async () => {
+    vi.doUnmock("esbuild");
+    vi.resetModules();
+    // Import after clearing the mock to exercise the installed esbuild.
+    const { build } = await import("esbuild");
+    const project = await fs.mkdtemp(path.join(os.tmpdir(), "build-proj-"));
+    const entry = path.join(project, "entry.mjs");
+    await fs.writeFile(path.join(project, "dep.mjs"), "export const a = 1;");
+    await fs.writeFile(
+      entry,
+      'import * as d from "./dep.mjs"; export const b = d.missing;',
+    );
+
+    const options = {
+      entryPoints: [entry],
+      bundle: true,
+      write: false,
+      logLevel: "silent",
+    } satisfies BuildOptions;
+    await expect(
+      build({ ...options, logOverride: { "import-is-undefined": "error" } }),
+    ).rejects.toMatchObject({ errors: [{ id: "import-is-undefined" }] });
+    const { warnings } = await build(options);
+    expect(warnings).toContainEqual(
+      expect.objectContaining({ id: "import-is-undefined" }),
+    );
+  });
+
+  it("rejects undefined imports inside node_modules, where esbuild hides the warning", async () => {
+    vi.doUnmock("esbuild");
+    vi.resetModules();
+    // Import after clearing the mock to exercise the installed esbuild.
+    const { build } = await import("esbuild");
+    const project = await fs.mkdtemp(path.join(os.tmpdir(), "build-proj-"));
+    const entry = path.join(project, "entry.mjs");
+    const lib = path.join(project, "node_modules", "lib");
+    await fs.mkdir(lib, { recursive: true });
+    await fs.writeFile(
+      path.join(lib, "package.json"),
+      '{"name":"lib","type":"module","exports":"./index.mjs"}',
+    );
+    await fs.writeFile(path.join(lib, "dep.mjs"), "export const a = 1;");
+    await fs.writeFile(
+      path.join(lib, "index.mjs"),
+      'import * as d from "./dep.mjs"; export const b = d.missing;',
+    );
+    await fs.writeFile(entry, 'import { b } from "lib"; export { b };');
+
+    const options = {
+      entryPoints: [entry],
+      bundle: true,
+      write: false,
+      logLevel: "silent",
+    } satisfies BuildOptions;
+    await expect(
+      build({ ...options, logOverride: { "import-is-undefined": "error" } }),
+    ).rejects.toMatchObject({ errors: [{ id: "import-is-undefined" }] });
+    const { warnings } = await build(options);
+    // esbuild hides this warning inside node_modules, so the build uses an override.
+    expect(warnings).not.toContainEqual(
+      expect.objectContaining({ id: "import-is-undefined" }),
+    );
   });
 
   it("logs warnings when rebuild returns warnings and no metafile", async () => {
@@ -269,5 +360,97 @@ describe("scripts/build.mjs", () => {
       "Failed to remove previous build output, proceeding anyway:",
       expect.any(Error),
     );
+  });
+});
+
+function svelteVersions(lock: string): readonly string[] {
+  const entries = /"(?:[^"\r\n]+\/)?svelte"\s*:\s*\[\s*"svelte@([^"\s]+)"/g;
+  return Array.from(lock.matchAll(entries)).flatMap((match) => match.slice(1));
+}
+
+function checkSvelteRuntime(
+  pluginLock: string,
+  vendorLock: string,
+): string | null {
+  const pluginVersions = new Set(svelteVersions(pluginLock));
+  const vendorVersions = new Set(svelteVersions(vendorLock));
+  const [runtime] = pluginVersions;
+  const [compiler] = vendorVersions;
+  const fix =
+    "Move the plugin's svelte range and lockfile together with the vendor's.";
+  if (pluginVersions.size !== 1 || runtime === undefined) {
+    return `Expected one plugin svelte version, found ${String(pluginVersions.size)}. ${fix}`;
+  }
+  if (vendorVersions.size !== 1 || compiler === undefined) {
+    return `Expected one vendor svelte version, found ${String(vendorVersions.size)}. ${fix}`;
+  }
+  if (!semver.gte(runtime, compiler)) {
+    return `Plugin svelte ${runtime} is older than vendor compiler ${compiler}. ${fix}`;
+  }
+  return null;
+}
+
+describe("bundled Svelte runtime", () => {
+  it("resolves one svelte, no older than the vendored library's compiler", async () => {
+    const [pluginLock, vendorLock] = await Promise.all([
+      fs.readFile(
+        fileURLToPath(new URL("../../bun.lock", import.meta.url)),
+        "utf8",
+      ),
+      fs.readFile(
+        fileURLToPath(
+          new URL(
+            "../../vendor/obsidian-plugin-library/bun.lock",
+            import.meta.url,
+          ),
+        ),
+        "utf8",
+      ),
+    ]);
+    expect(checkSvelteRuntime(pluginLock, vendorLock)).toBeNull();
+  });
+
+  it("resolves the same svelte runtime for the plugin and the vendored library", async () => {
+    const pluginRequire = createRequire(
+      fileURLToPath(new URL("../../package.json", import.meta.url)),
+    );
+    const vendorRequire = createRequire(
+      await fs.realpath(
+        fileURLToPath(
+          new URL(
+            "../../node_modules/@polyipseity/obsidian-plugin-library/package.json",
+            import.meta.url,
+          ),
+        ),
+      ),
+    );
+    const [pluginRuntime, vendorRuntime] = await Promise.all([
+      fs.realpath(pluginRequire.resolve("svelte/package.json")),
+      fs.realpath(vendorRequire.resolve("svelte/package.json")),
+    ]);
+    expect(vendorRuntime).toBe(pluginRuntime);
+  });
+
+  it("rejects two distinct svelte versions in the plugin lock", () => {
+    const vendorLock = '"svelte": ["svelte@5.59.2"]';
+    const pluginLock = `${vendorLock},
+      "@polyipseity/obsidian-plugin-library/svelte": ["svelte@5.60.0"]`;
+    expect(checkSvelteRuntime(pluginLock, vendorLock)).toContain(
+      "Expected one plugin svelte version, found 2",
+    );
+  });
+
+  it("rejects a plugin svelte older than the vendor compiler", () => {
+    const pluginLock = '"svelte": ["svelte@5.56.8"]';
+    const vendorLock = '"svelte": ["svelte@5.59.2"]';
+    expect(checkSvelteRuntime(pluginLock, vendorLock)).toContain(
+      "Plugin svelte 5.56.8 is older than vendor compiler 5.59.2",
+    );
+  });
+
+  it("ignores packages whose names merely contain svelte", () => {
+    const lock = `"eslint-plugin-svelte": ["eslint-plugin-svelte@3.22.0"],
+      "svelte-preprocess": ["svelte-preprocess@6.0.3"]`;
+    expect(svelteVersions(lock)).toEqual([]);
   });
 });

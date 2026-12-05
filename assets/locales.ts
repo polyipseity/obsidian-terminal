@@ -13,6 +13,7 @@ export namespace PluginLocales {
     DEFAULT_NAMESPACE,
     FALLBACK_LANGUAGES,
     FORMATTERS,
+    RETURN_EMPTY_STRING,
     RETURN_NULL,
   } = LibraryLocales;
   const sync = syncLocale<typeof en>();

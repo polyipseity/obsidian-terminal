@@ -7,12 +7,45 @@ describe("PluginLocales", () => {
   it("exports defaults from library and namespaces", () => {
     expect(PluginLocales.DEFAULT_LANGUAGE).toBe("en");
     expect(PluginLocales.DEFAULT_NAMESPACE).toBe("translation");
+    expect(PluginLocales.RETURN_EMPTY_STRING).toBe(true);
 
     // NAMESPACES should include the three expected namespaces
     const namespaces = Array.from(PluginLocales.NAMESPACES);
     expect(namespaces).toEqual(
       expect.arrayContaining(["translation", "language", "asset"]),
     );
+  });
+
+  describe("keeps empty translations empty", () => {
+    const emptyKeys = [
+      "components.profile.platform-description-",
+      "components.keymappings.placeholders.ignore",
+      "components.keymappings.placeholders.passthrough",
+      "components.keymappings.placeholders.scrollToBottom",
+      "components.keymappings.placeholders.scrollToTop",
+      "components.keymappings.placeholders.sendToObsidian",
+    ] as const;
+
+    it.each(["en", "de", "zh-Hans"])("%s", async (language) => {
+      const i18n = await createI18n(
+        PluginLocales.RESOURCES,
+        PluginLocales.FORMATTERS,
+        {
+          lng: language,
+          defaultNS: PluginLocales.DEFAULT_NAMESPACE,
+          fallbackLng: PluginLocales.FALLBACK_LANGUAGES,
+          returnNull: PluginLocales.RETURN_NULL,
+          returnEmptyString: PluginLocales.RETURN_EMPTY_STRING,
+        },
+      );
+      for (const key of emptyKeys) {
+        expect(i18n.t(key), key).toBe("");
+      }
+      const currentKey = "components.profile.platform-description-current";
+      const current = i18n.t(currentKey);
+      expect(current).toMatch(/\S/u);
+      expect(current).not.toBe(currentKey);
+    });
   });
 
   it("provides en resources (translation, asset, language)", async () => {

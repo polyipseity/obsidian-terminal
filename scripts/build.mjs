@@ -36,6 +36,9 @@ async function esbuild() {
     loader: {},
     logLevel: "info",
     logLimit: 0,
+    // The vendored Svelte components import compiler helpers from this plugin's runtime.
+    // An older runtime leaves those imports undefined; esbuild warns, but not inside node_modules.
+    logOverride: { "import-is-undefined": "error" },
     metafile: true,
     minify: !DEV,
     outdir: PATHS.outDir,
