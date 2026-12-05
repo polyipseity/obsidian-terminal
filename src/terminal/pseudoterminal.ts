@@ -60,7 +60,6 @@ import {
 
 import ansi from "ansi-escape-sequences";
 import AsyncLock from "async-lock";
-import type { ChildProcessWithoutNullStreams as PipedChildProcess } from "node:child_process";
 import type { DeveloperConsoleContext } from "obsidian-terminal";
 import type { Position } from "source-map";
 import type { FileResult } from "tmp-promise";
@@ -83,6 +82,11 @@ import {
 import unixPseudoterminalPy from "./unix_pseudoterminal.py";
 import win32ConPtyPy from "./win32_conpty.py";
 import win32ResizerPy from "./win32_resizer.py";
+
+// Types only. Mobile builds flag static imports of Node.js built-ins, even
+// type-only imports. TypeScript erases this alias.
+type PipedChildProcess =
+  import("node:child_process").ChildProcessWithoutNullStreams;
 
 const childProcess = dynamicRequire<typeof import("node:child_process")>(
     BUNDLE,

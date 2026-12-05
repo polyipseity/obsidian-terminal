@@ -28,6 +28,7 @@ import { type AsyncOrSync, noop } from "ts-essentials";
 import { BUNDLE } from "../imports.js";
 import { DOMClasses2 } from "../magic.js";
 import type { Settings } from "../settings-data.js";
+import { createDetachedElement } from "../utils.js";
 import type { $App } from "../@types/obsidian.js";
 import {
   type DroppedPathOptions,
@@ -1253,7 +1254,7 @@ export class FollowThemeAddon implements ITerminalAddon {
     }
 
     // Robust path: let the browser resolve var(...) into a concrete color
-    const probe = doc.createElement("div");
+    const probe = createDetachedElement(doc, "div");
     probe.classList.add(DOMClasses2.COLOR_PROBE);
     probe.style.backgroundColor = `var(${varName})`;
     const resolved = ((): string => {
@@ -1722,7 +1723,7 @@ export class FollowThemeAddon implements ITerminalAddon {
       return null;
     }
 
-    const span = doc.createElement("span");
+    const span = createDetachedElement(doc, "span");
     // A fresh element has an empty `color`; assigning the input tests whether the browser can parse it.
     span.style.color = input ?? "";
 

@@ -2,8 +2,7 @@
  * Unit tests for `src/terminal/tab-program-icons.ts`: a program's logo on
  * the tile of a program's logo, with the marks, as it is registered for a
  * tab. What the stylesheet does with it is asked in `tab-icons.spec.ts`;
- * here, what the icon is made of, and the one rule of `tab-status.css` that
- * is about a logo.
+ * here, how the icon fits each logo and rounds its corners.
  */
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -47,24 +46,11 @@ const FACES = Object.keys(TAB_FACES).filter(
   )
     .replace(/\/\*[\s\S]*?\*\//gu, "")
     .replace(/\s+/gu, " "),
-  /** Every rule of the stylesheet: its selectors and what it declares, each as one line. */
-  rules = [...css.matchAll(/(?<selectors>[^{}]+)\{(?<body>[^{}]*)\}/gu)].map(
-    (match) => ({
-      body: (match.groups?.["body"] ?? "").trim(),
-      selectors: (match.groups?.["selectors"] ?? "").trim(),
-    }),
-  ),
   border = TAB_PROGRAM_TILE.border * TAB_ICON_TILE_BOX.size,
   middle = {
     x: TAB_ICON_TILE_BOX.x + TAB_ICON_TILE_BOX.size / 2,
     y: TAB_ICON_TILE_BOX.y + TAB_ICON_TILE_BOX.size / 2,
   };
-
-/** The class the stylesheet addresses an image by: the last of those it is given. */
-const FACE = {
-  contain: PROGRAM_ICON_FACE_CLASSES.contain.split(" ").at(-1) ?? "",
-  cover: PROGRAM_ICON_FACE_CLASSES.cover.split(" ").at(-1) ?? "",
-};
 
 const XML_TAG =
   /<(?<close>\/)?(?<tag>[A-Za-z][\w.-]*)(?<attributes>(?:\s+[\w:.-]+="[^"<&]*")*)\s*(?<empty>\/)?>/uy;
@@ -307,33 +293,28 @@ describe("programIconFaceCorner", () => {
     );
   });
 
-  it("is what the stylesheet rounds an icon that fills the face to", () => {
-    const found = rules.filter(
-      (each) => each.selectors === `.tts .${FACE.cover}`,
-    );
-    expect(found).toHaveLength(1);
-    expect(found[0]?.body).toBe(
-      `clip-path: inset(0 round ${tabIconNumber(programIconFaceCorner())}px);`,
-    );
-  });
+  it.each(FACES)(
+    "rounds only the image of %s when it fills the face",
+    (name) => {
+      const icon = composeProgramIcon(name),
+        clip = ` clip-path="inset(0 round ${tabIconNumber(programIconFaceCorner())}px)"`,
+        cutting = / (?:clip(?:-path)?|mask(?:-[\w-]+)?)="[^"]*"/gu;
+      const expected = TAB_FACES[name].fit === "cover" ? [clip] : [];
+      expect(icon.match(cutting) ?? []).toEqual(expected);
+      expect(logoOf(icon).match(cutting) ?? []).toEqual(expected);
+      const markup = icon.replace(/\shref="data:[^"]*"/gu, "");
+      expect(markup).not.toMatch(/\sstyle="/u);
+      expect(markup.match(/clip|mask/giu) ?? []).toHaveLength(expected.length);
+    },
+  );
 });
 
 describe("a logo in the stylesheet", () => {
-  it("is addressed only by the classes the icon gives it, and by one rule", () => {
-    expect(FACE).toEqual({ contain: "tts-face-mark", cover: "tts-face-icon" });
-    const given = Object.values(PROGRAM_ICON_FACE_CLASSES).flatMap((classes) =>
-        classes.split(" "),
-      ),
-      addressed = [...new Set(css.match(/\.tts-face[\w-]*/gu))];
-    expect(addressed).toEqual([`.${FACE.cover}`]);
-    for (const name of addressed) {
-      expect(given.map((each) => `.${each}`)).toContain(name);
-    }
-    expect(
-      rules
-        .filter((each) => /\.tts-face|tts-set-face/u.test(each.selectors))
-        .map((each) => each.selectors),
-    ).toEqual([`.tts .${FACE.cover}`]);
-    expect(css).not.toContain("--tts-face");
+  it("keeps the logo classes and leaves their styling to the icon", () => {
+    expect(PROGRAM_ICON_FACE_CLASSES).toEqual({
+      contain: "tts-face tts-face-mark",
+      cover: "tts-face tts-face-icon",
+    });
+    expect(css).not.toMatch(/\.tts-face|\.tts-set-face|--tts-face/u);
   });
 });

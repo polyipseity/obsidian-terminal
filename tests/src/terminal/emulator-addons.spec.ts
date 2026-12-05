@@ -7568,15 +7568,47 @@ describe("FollowThemeAddon", () => {
     const popout = popoutDocument(pane(PANE).content);
     setVariables(popout.body, {
       "--background-primary": "rgb(5, 6, 7)",
-      "--interactive-accent": ACCENT,
       "--text-normal": TEXT,
     });
     const element = terminalElement(pane(OTHER_PANE, popout.body).content),
       mainWindow = vi.spyOn(window, "getComputedStyle"),
+      created = vi.spyOn(popout, "createElement"),
       bed = createBed(element);
 
     expect(bed.terminal.options.theme?.background).toBe(OTHER_PANE);
     expect(mainWindow).not.toHaveBeenCalled();
+    // The unset accent needs a div to resolve its variable. RGB parsing uses spans.
+    for (const tag of ["div", "span"]) {
+      expect(
+        created.mock.results.some(
+          (result) =>
+            result.type === "return" &&
+            result.value.localName === tag &&
+            result.value.ownerDocument === popout,
+        ),
+      ).toBe(true);
+    }
+  });
+
+  it("keeps an unparseable background colour out of the pop-out's body", () => {
+    const popout = popoutDocument(pane("").content),
+      element = terminalElement(popout.body);
+    setVariables(popout.body, {
+      "--background-primary": "1px",
+      "--interactive-accent": ACCENT,
+      "--text-normal": TEXT,
+    });
+    const created = vi.spyOn(popout, "createElement"),
+      changes = new MutationObserver(noop);
+    changes.observe(popout.body, { childList: true, subtree: true });
+    try {
+      const bed = createBed(element, { bgVar: "--background-primary" });
+      expect(created.mock.calls.map(([tag]) => tag)).toContain("span");
+      expect(bed.terminal.options.theme).toEqual({});
+      expect(changes.takeRecords()).toEqual([]);
+    } finally {
+      changes.disconnect();
+    }
   });
 
   it("reads the theme again when the terminal moves to another window", () => {

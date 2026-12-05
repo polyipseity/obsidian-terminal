@@ -28,6 +28,7 @@ import {
   TAB_ICON_WRAPPER_ATTRIBUTES,
   composeTileIcon,
   composeTabIcon,
+  tabIconNumber,
   tabIconSkinned,
 } from "../../../src/terminal/tab-icons.js";
 import {
@@ -2442,50 +2443,23 @@ describe("tab-status.css", () => {
     });
 
     it("is never cut: the only clip is the rounding of a logo that fills the face, to the face's corners", () => {
-      const cutting = READ.filter((rule) =>
-        [...rule.declarations.keys()].some((property) =>
-          /^(?:clip|clip-path|mask(?:-.+)?)$/u.test(property),
-        ),
+      const corner = `inset(0 round ${tabIconNumber(programIconFaceCorner())}px)`;
+      // Includes declarations inside keyframes and conditional rules.
+      expect(css.replace(/\/\*[\s\S]*?\*\//gu, "")).not.toMatch(
+        /(?:^|[;{])\s*(?:-webkit-)?(?:clip(?:-path)?|mask(?:-[\w-]+)?)\s*:/iu,
       );
-      expect(cutting).toHaveLength(1);
-      expect(
-        sheet.rules.filter((rule) => /clip|mask/u.test(rule.body)),
-      ).toHaveLength(1);
-      // The tile's radius less its border, in units, as the icon writes numbers.
-      expect([...(cutting[0]?.declarations ?? [])]).toEqual([
-        [
-          "clip-path",
-          `inset(0 round ${String(Math.round(programIconFaceCorner() * 100) / 100)}px)`,
-        ],
-      ]);
-      // It reaches such a logo and nothing else, whatever the tab says.
-      for (const icon of [
-        "bezel",
-        "tile",
-        ...PROGRAM_ICONS.map(([kind]) => kind),
-      ] as const) {
-        for (const status of [null, ...STATUSES]) {
-          for (const motion of MOTIONS) {
-            const on = view({ icon, motion, status }),
-              cut = within(on.icon)
-                .filter(
-                  (chain) => declared(on, chain, "clip-path") !== undefined,
-                )
-                .map((chain) => subject(chain).attributes.get("class"));
-            expect(cut, `${icon} ${String(status)}`).toEqual(
-              icon === "cover" ? ["tts-face tts-face-icon"] : [],
-            );
-          }
-        }
-      }
-      // Nor does an icon cut itself.
-      for (const source of [
-        composeTabIcon(),
-        composeTileIcon(),
-        composeProgramIcon("amp"),
-        composeProgramIcon("openai"),
-      ]) {
-        expect(source).not.toMatch(/clip-path|mask/u);
+      for (const [icon, root] of [...ICONS, ...PROGRAM_ICONS]) {
+        const cut = within([root]).flatMap((chain) => {
+          const { tag, attributes } = subject(chain);
+          return [...attributes]
+            .filter(([key]) => /^(?:clip(?:-path)?|mask(?:-.+)?)$/u.test(key))
+            .map(([key, value]) => [tag, attributes.get("class"), key, value]);
+        });
+        expect(cut, icon).toEqual(
+          icon === "cover"
+            ? [["image", "tts-face tts-face-icon", "clip-path", corner]]
+            : [],
+        );
       }
     });
 
