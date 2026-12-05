@@ -426,16 +426,53 @@ describe("profile editor executable reset", () => {
     editor.modal.onClose();
   });
 
-  it("keeps today's empty default for a profile nothing identifies", async () => {
-    platform.current = "darwin";
-    const editor = await openEditor({
-      ...Settings.Profile.DEFAULTS.integrated,
-      executable: "fish",
-    });
-    await editor.reset();
-    expect(editor.saved()).toHaveProperty("executable", "");
-    editor.modal.onClose();
-  });
+  it.each([
+    ["darwin", "/bin/zsh"],
+    ["linux", "/bin/sh"],
+    ["win32", WINDOWS_CMD_PATH],
+  ] as const)(
+    "resets a profile nothing identifies on %s to %s",
+    async (current, expected) => {
+      platform.current = current;
+      const editor = await openEditor({
+        ...Settings.Profile.DEFAULTS.integrated,
+        executable: "fish",
+      });
+      await editor.reset();
+      expect(editor.saved()).toHaveProperty("executable", expected);
+      expect(editor.field().value).toBe(expected);
+      editor.modal.onClose();
+    },
+  );
+
+  it.each([
+    ["darwin", "/bin/zsh"],
+    ["linux", "/bin/sh"],
+  ] as const)(
+    "resets a Bash profile saved without a preset on %s to %s",
+    async (current, expected) => {
+      platform.current = current;
+      // As a profile added before presets were stored: a list id, no preset
+      // key, macOS and Linux, and an executable that was cleared.
+      const stored = Settings.Profile.fix(
+        JSON.parse(
+          JSON.stringify({
+            ...PROFILE_PRESETS.bashIntegrated,
+            executable: "",
+            name: "My shell",
+          }),
+        ),
+      );
+      expect(stored.valid).toBe(true);
+      expect(stored.value).not.toHaveProperty("preset");
+      const editor = await openEditor(stored.value, UUID);
+      expect(editor.field().value).toBe("");
+      await editor.reset();
+      expect(editor.saved()).toHaveProperty("executable", expected);
+      expect(editor.field().value).toBe(expected);
+      editor.modal.onClose();
+    },
+  );
 
   it("keeps a typed bash on a Windows Bash profile", async () => {
     // The profile targets Windows; this device does not need to.

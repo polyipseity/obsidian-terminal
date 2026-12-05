@@ -2296,48 +2296,191 @@ describe("src/settings-data.ts", () => {
       }
     });
 
-    it("keeps the type default for a profile nothing identifies", () => {
-      expect(
-        Settings.Profile.defaultExecutable(
-          { ...PROFILE_PRESETS.bashIntegrated, executable: "" },
-          UUID,
+    describe("a profile nothing identifies", () => {
+      // Executables of the default profiles, written out by hand.
+      const ZSH = "/bin/zsh",
+        SH = "/bin/sh",
+        TERMINAL_APP =
+          "/System/Applications/Utilities/Terminal.app/Contents/macOS/Terminal",
+        XTERM = "xterm",
+        CMD = WINDOWS_CMD_PATH;
+
+      it.each([
+        ["macOS", { darwin: true }, "darwin", ZSH, TERMINAL_APP],
+        ["macOS", { darwin: true }, "linux", ZSH, TERMINAL_APP],
+        ["macOS", { darwin: true }, "win32", ZSH, TERMINAL_APP],
+        ["Linux", { linux: true }, "darwin", SH, XTERM],
+        ["Linux", { linux: true }, "linux", SH, XTERM],
+        ["Linux", { linux: true }, "win32", SH, XTERM],
+        ["Windows", { win32: true }, "darwin", CMD, CMD],
+        ["Windows", { win32: true }, "linux", CMD, CMD],
+        ["Windows", { win32: true }, "win32", CMD, CMD],
+        [
+          "macOS and Linux",
+          { darwin: true, linux: true },
           "darwin",
-        ),
-      ).toBe("");
-      expect(
-        Settings.Profile.defaultExecutable(
-          { ...PROFILE_PRESETS.cmdExternal, executable: "" },
-          null,
+          ZSH,
+          TERMINAL_APP,
+        ],
+        ["macOS and Linux", { darwin: true, linux: true }, "linux", SH, XTERM],
+        ["macOS and Linux", { darwin: true, linux: true }, "win32", SH, XTERM],
+        [
+          "macOS and Linux",
+          { darwin: true, linux: true },
+          "android",
+          SH,
+          XTERM,
+        ],
+        [
+          "macOS and Windows",
+          { darwin: true, win32: true },
+          "darwin",
+          ZSH,
+          TERMINAL_APP,
+        ],
+        [
+          "macOS and Windows",
+          { darwin: true, win32: true },
+          "linux",
+          ZSH,
+          TERMINAL_APP,
+        ],
+        ["macOS and Windows", { darwin: true, win32: true }, "win32", CMD, CMD],
+        [
+          "Linux and Windows",
+          { linux: true, win32: true },
+          "darwin",
+          SH,
+          XTERM,
+        ],
+        ["Linux and Windows", { linux: true, win32: true }, "linux", SH, XTERM],
+        ["Linux and Windows", { linux: true, win32: true }, "win32", CMD, CMD],
+        [
+          "all three",
+          { darwin: true, linux: true, win32: true },
+          "darwin",
+          ZSH,
+          TERMINAL_APP,
+        ],
+        [
+          "all three",
+          { darwin: true, linux: true, win32: true },
+          "linux",
+          SH,
+          XTERM,
+        ],
+        [
+          "all three",
+          { darwin: true, linux: true, win32: true },
           "win32",
-        ),
-      ).toBe("");
+          CMD,
+          CMD,
+        ],
+        [
+          "none",
+          { darwin: false, linux: false, win32: false },
+          "darwin",
+          ZSH,
+          TERMINAL_APP,
+        ],
+        [
+          "none",
+          { darwin: false, linux: false, win32: false },
+          "linux",
+          SH,
+          XTERM,
+        ],
+        [
+          "none",
+          { darwin: false, linux: false, win32: false },
+          "win32",
+          CMD,
+          CMD,
+        ],
+        [
+          "none",
+          { darwin: false, linux: false, win32: false },
+          "ios",
+          SH,
+          XTERM,
+        ],
+      ] as const)(
+        "resets a profile for %s (%j) on %s to the default of its platform",
+        (_label, platforms, current, integrated, external) => {
+          for (const id of [UUID, null]) {
+            expect(
+              Settings.Profile.defaultExecutable(
+                { ...Settings.Profile.DEFAULTS.integrated, platforms },
+                id,
+                current,
+              ),
+            ).toBe(integrated);
+            expect(
+              Settings.Profile.defaultExecutable(
+                { ...Settings.Profile.DEFAULTS.external, platforms },
+                id,
+                current,
+              ),
+            ).toBe(external);
+          }
+        },
+      );
+
+      it.each([
+        ["darwin", ZSH],
+        ["linux", SH],
+      ] as const)(
+        "resets a Bash profile saved without a preset on %s to %s",
+        (current, expected) => {
+          // As a profile added before presets were stored: a list id, no
+          // preset key, and an executable that was cleared.
+          const saved: unknown = JSON.parse(
+              JSON.stringify({
+                ...PROFILE_PRESETS.bashIntegrated,
+                executable: "",
+                name: "My shell",
+              }),
+            ),
+            fixed = Settings.Profile.fix(saved),
+            profile = runnable(fixed.value);
+          expect(fixed.valid).toBe(true);
+          expect(profile).not.toHaveProperty("preset");
+          expect(
+            Settings.Profile.defaultExecutable(profile, UUID, current),
+          ).toBe(expected);
+        },
+      );
     });
 
     it("ignores an id or preset of another type", () => {
+      // The defaults of the profile's own type and platform, not the
+      // executables of the presets named.
       expect(
         Settings.Profile.defaultExecutable(
           {
             ...Settings.Profile.DEFAULTS.integrated,
-            platforms: { win32: true },
+            platforms: { darwin: true },
           },
-          "win32ExternalDefault",
-          "win32",
+          "darwinExternalDefault",
+          "darwin",
         ),
-      ).toBe("");
+      ).toBe("/bin/zsh");
       expect(
         Settings.Profile.defaultExecutable(
           { ...PROFILE_PRESETS.xtermExternal, preset: "bashIntegrated" },
           UUID,
-          "linux",
+          "darwin",
         ),
-      ).toBe("");
+      ).toBe(
+        "/System/Applications/Utilities/Terminal.app/Contents/macOS/Terminal",
+      );
       expect(
         Settings.Profile.defaultExecutable(
           { ...PROFILE_PRESETS.bashIntegrated, preset: "fishIntegrated" },
           UUID,
           "linux",
         ),
-      ).toBe("");
+      ).toBe("/bin/sh");
       expect(
         Settings.Profile.presetOf(
           { ...PROFILE_PRESETS.bashIntegrated, preset: "constructor" },
