@@ -2428,6 +2428,12 @@ export class RightClickActionAddon implements ITerminalAddon {
       if (action === "default") {
         return;
       }
+      // The program receives mouse reports and may handle the click itself.
+      // Shift forces the plugin action. Outside macOS, xterm skips Shift-click reports.
+      if (terminal.modes.mouseTrackingMode !== "none" && !ev.shiftKey) {
+        consumeEvent(ev);
+        return;
+      }
       (async (): Promise<void> => {
         switch (action) {
           case "nothing":
