@@ -451,6 +451,7 @@ export async function prewarmConPtyProfile(
   const { platform = Platform.CURRENT } = options;
   if (
     profile.type !== "integrated" ||
+    profile.executable.trim() === "" ||
     platform !== "win32" ||
     profile.win32Backend !== "conpty" ||
     profile.pythonExecutable !== "" ||

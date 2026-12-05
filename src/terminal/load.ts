@@ -92,6 +92,7 @@ export function loadTerminal(context: TerminalPlugin): void {
     getPrewarmProfile = (): Settings.Profile | null => {
       const isCandidate = (profile: Settings.Profile): boolean =>
         profile.type === "integrated" &&
+        profile.executable.trim() !== "" &&
         profile.win32Backend === "conpty" &&
         !profile.pythonExecutable &&
         Settings.Profile.isCompatible(profile, Platform.CURRENT);

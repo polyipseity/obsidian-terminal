@@ -38,19 +38,19 @@ import {
 import { tick } from "../../support/helpers.js";
 import type { ShellPseudoterminalArguments } from "../../../src/terminal/pseudoterminal.js";
 
-const {
-  checkWindowsPythonMock,
-  checkWindowsResizerPackagesMock,
-  notice2Spy,
-  platform,
-} = vi.hoisted(() => ({
-  platform: { windows: false },
-  checkWindowsResizerPackagesMock:
-    vi.fn<(pythonExecutable: string) => Promise<boolean>>(),
-  checkWindowsPythonMock: vi.fn<typeof checkWindowsPython>(),
-  notice2Spy:
-    vi.fn<(message: () => string, timeout: number, context: unknown) => void>(),
-}));
+const platform = vi.hoisted(
+  (): { windows: boolean; current?: "linux" | "win32" } => ({ windows: false }),
+);
+const { checkWindowsPythonMock, checkWindowsResizerPackagesMock, notice2Spy } =
+  vi.hoisted(() => ({
+    checkWindowsResizerPackagesMock:
+      vi.fn<(pythonExecutable: string) => Promise<boolean>>(),
+    checkWindowsPythonMock: vi.fn<typeof checkWindowsPython>(),
+    notice2Spy:
+      vi.fn<
+        (message: () => string, timeout: number, context: unknown) => void
+      >(),
+  }));
 
 vi.mock("@polyipseity/obsidian-plugin-library", async (importOriginal) => {
   const actual =
@@ -62,7 +62,10 @@ vi.mock("@polyipseity/obsidian-plugin-library", async (importOriginal) => {
     Platform: {
       ...actual.Platform,
       get CURRENT() {
-        return platform.windows ? "win32" : actual.Platform.CURRENT;
+        return (
+          platform.current ??
+          (platform.windows ? "win32" : actual.Platform.CURRENT)
+        );
       },
     },
     notice2: notice2Spy,
@@ -1174,6 +1177,7 @@ describe("openProfile with an empty executable", () => {
   }
 
   beforeEach(() => {
+    platform.current = "linux";
     Object.defineProperty(Pseudoterminal, "PLATFORM_PSEUDOTERMINAL", {
       configurable: true,
       value: RecordingPseudoterminal,
@@ -1190,7 +1194,7 @@ describe("openProfile with an empty executable", () => {
         originalPty,
       );
     }
-    platform.windows = false;
+    delete platform.current;
     constructed.mockClear();
     vi.mocked(spawnExternalTerminalEmulator).mockClear();
     checkWindowsPythonMock.mockReset();
@@ -1218,7 +1222,7 @@ describe("openProfile with an empty executable", () => {
   )(
     "refuses $executable (Windows: $windows, $win32Backend, name: $name) before any spawn or Python check",
     async ({ windows, win32Backend, executable, name, message }) => {
-      platform.windows = windows;
+      platform.current = windows ? "win32" : "linux";
       const ctx = await englishContext();
       await expect(
         openProfile(ctx, integratedProfile({ executable, name, win32Backend })),
@@ -1550,6 +1554,19 @@ describe("prewarmConPtyProfile on Windows", () => {
     expect(ensureSpare).toHaveBeenCalledTimes(1);
     expect(ensureSpare?.mock.calls[0]?.[0]).toBe("C:\\Python312\\python.exe");
   });
+
+  it.each(["", "  "])(
+    "skips the Python check and spare for blank executable %j",
+    async (executable) => {
+      checkWindowsPythonMock.mockResolvedValue(diagnosis());
+      await prewarmOnWindows(
+        context(),
+        integratedProfile({ executable, pythonExecutable: "" }),
+      );
+      expect(checkWindowsPythonMock).not.toHaveBeenCalled();
+      expect(ensureSpare).not.toHaveBeenCalled();
+    },
+  );
 
   it.each<readonly [boolean, string | null]>([
     [false, null],
