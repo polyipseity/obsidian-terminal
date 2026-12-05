@@ -179,6 +179,29 @@ export function noticeWin32ConhostFallback(
   );
 }
 
+/**
+ * Refuses a profile whose executable is empty or only whitespace: nothing
+ * would start, and the failure would not say why.
+ *
+ * @throws an error whose message names the profile, when it has a name
+ */
+function assertExecutable(
+  context: TerminalPlugin,
+  profile: Settings.Profile.External | Settings.Profile.Integrated,
+): void {
+  if (profile.executable.trim() !== "") return;
+  const i18n = context.language.value,
+    name = Settings.Profile.name(profile);
+  throw new Error(
+    name
+      ? i18n.t("errors.profile-executable-empty-named", {
+          interpolation: { escapeValue: false },
+          name,
+        })
+      : i18n.t("errors.profile-executable-empty"),
+  );
+}
+
 export const PROFILE_PROPERTIES: {
   readonly [key in Settings.Profile.Type]: {
     readonly available: boolean;
@@ -211,10 +234,11 @@ export const PROFILE_PROPERTIES: {
     available: SUPPORTS_EXTERNAL_TERMINAL_EMULATOR,
     integratable: false,
     async opener(
-      _context: TerminalPlugin,
+      context: TerminalPlugin,
       profile: Settings.Profile.Typed<"external">,
       options?: OpenOptions,
     ) {
+      assertExecutable(context, profile);
       await spawnExternalTerminalEmulator(profile.executable, profile.args, {
         cwd: options?.cwd,
         environment: profile.environment,
@@ -243,12 +267,9 @@ export const PROFILE_PROPERTIES: {
       if (!Settings.Profile.isCompatible(profile, Platform.CURRENT)) {
         return null;
       }
+      // Before any Python work: nothing would start on any backend.
+      assertExecutable(context, profile);
       const isWin = deopaque(Platform.CURRENT) === "win32";
-      if (isWin && win32Backend === "conpty" && executable === "") {
-        throw new Error(
-          context.language.value.t("errors.profile-executable-empty"),
-        );
-      }
       if (isWin && /^\/(?![\\/])/u.test(pythonExecutable)) {
         notice2(
           () =>
