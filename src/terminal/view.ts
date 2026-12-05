@@ -816,8 +816,14 @@ export class TerminalView extends ItemView {
   }
 
   protected set emulator(val: TerminalView.EMULATOR | null) {
-    const { context: plugin } = this;
-    this.#emulator0?.close(false).catch((error: unknown) => {
+    const { context: plugin } = this,
+      previous = this.#emulator0,
+      // Both guards account for test stubs that can lack addons or clearDecorations.
+      search =
+        previous && "addons" in previous ? previous.addons.search : void 0;
+    if (typeof search?.clearDecorations === "function") stopFindSearch(search);
+    if (this.find) this.find[1].results = "";
+    previous?.close(false).catch((error: unknown) => {
       printError(
         anyToError(error),
         () => plugin.language.value.t("errors.error-killing-pseudoterminal"),
@@ -2282,11 +2288,6 @@ export class TerminalView extends ItemView {
                   emulator.reopen();
                   emulator.resize(false).catch(warn);
                 }),
-                () => {
-                  if (this.find) {
-                    this.find[1].results = "";
-                  }
-                },
               ),
               dragAndDrop: new DragAndDropAddon(
                 context,
@@ -2624,6 +2625,8 @@ export class TerminalView extends ItemView {
         );
         renderer.use(settings.value.preferredRenderer);
         search.onDidChangeResults((results0) => {
+          const find = this.find;
+          if (this.emulator !== emulator || !find) return;
           const { resultIndex, resultCount } = results0,
             results =
               resultIndex === -1 && resultCount > 0
@@ -2638,9 +2641,7 @@ export class TerminalView extends ItemView {
                       index: resultIndex + 1,
                     },
                   });
-          if (this.find) {
-            this.find[1].results = results;
-          }
+          find[1].results = results;
         });
 
         this.emulator = emulator;

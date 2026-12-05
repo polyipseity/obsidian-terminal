@@ -2466,33 +2466,62 @@ describe("closing terminal Find", () => {
     });
     const { context } = makeTerminalContext();
     const { view } = makeTerminalLeaf(context);
-    const terminal = new Terminal({ allowProposedApi: true });
-    const search = new SearchAddon();
-    onTestFinished(() => {
+    const finishClose = deferred();
+    onTestFinished(async () => {
       view.unload();
-      terminal.dispose();
+      finishClose.resolve(undefined);
+      await finishClose.promise;
       view.contentEl.remove();
     });
 
     await view["onOpen"]();
     document.body.append(view.contentEl);
-    terminal.open(view.contentEl);
-    terminal.loadAddon(search);
-    // Keep xterm and Find real, without starting a shell.
-    vi.spyOn(TerminalView, "EMULATOR").mockImplementation(function () {
-      Object.assign(this, {
-        addons: { search },
-        close: vi.fn().mockResolvedValue(undefined),
-        terminal,
-      });
+    vi.spyOn(library, "awaitCSS").mockImplementation(async (element) => {
+      Object.assign(element, { onWindowMigrated: vi.fn(() => vi.fn()) });
     });
-    view["emulator"] = new TerminalView.EMULATOR(
-      view.contentEl,
-      vi.fn(() => pseudoterminal()),
+    vi.spyOn(library, "notice2").mockImplementation(vi.fn());
+    vi.spyOn(library, "onResize").mockImplementation(vi.fn());
+    // Keep the view's listener and disposer wiring, with no shell to start.
+    vi.spyOn(TerminalView, "EMULATOR").mockImplementation(
+      function (element, _factory, _state, _options, addons) {
+        if (!addons) throw new Error("Missing terminal view addons");
+        const terminal = new Terminal({ allowProposedApi: true });
+        const search = new SearchAddon();
+        terminal.open(element);
+        terminal.loadAddon(new Unicode11Addon());
+        terminal.loadAddon(search);
+        Object.assign(this, {
+          addons: { ...addons, search },
+          close: vi.fn(async () => {
+            element.remove();
+            await finishClose.promise;
+            search.dispose();
+            addons.disposer.dispose();
+            terminal.dispose();
+          }),
+          pseudoterminal: new Promise<never>(() => {}),
+          resize: vi.fn().mockResolvedValue(undefined),
+          terminal,
+        });
+      },
     );
 
-    function write(data: string): void {
-      terminal.write(data);
+    async function startEmulator(): Promise<TerminalView.EMULATOR> {
+      view["startEmulator"](false);
+      await tick();
+      const emulator = view["emulator"];
+      expect.assert(emulator);
+      return emulator;
+    }
+
+    const emulator = await startEmulator();
+    const {
+      terminal,
+      addons: { search },
+    } = emulator;
+
+    function write(data: string, target = terminal): void {
+      target.write(data);
       vi.advanceTimersByTime(0);
     }
 
@@ -2508,7 +2537,20 @@ describe("closing terminal Find", () => {
     const input = await openFind();
     await typeQuery(input, "match");
     expect(terminal.getSelection()).toBe("match");
-    return { input, openFind, search, terminal, view, write };
+    const find = view["find"];
+    expect.assert(find);
+    return {
+      emulator,
+      find,
+      finishClose,
+      input,
+      openFind,
+      search,
+      startEmulator,
+      terminal,
+      view,
+      write,
+    };
   }
 
   it.for([
@@ -2545,7 +2587,12 @@ describe("closing terminal Find", () => {
         close.click();
       }
 
-      expect.soft(clearDecorations).toHaveBeenCalledExactlyOnceWith();
+      if (path === "view unload") {
+        // #closeFind and the emulator setter each stop the search.
+        expect.soft(clearDecorations).toHaveBeenCalledTimes(2);
+      } else {
+        expect.soft(clearDecorations).toHaveBeenCalledExactlyOnceWith();
+      }
       // Give an already queued refresh time to fire before any further writes.
       vi.advanceTimersByTime(200);
       write("\r\noutput after closing Find");
@@ -2655,6 +2702,127 @@ describe("closing terminal Find", () => {
     vi.advanceTimersByTime(100);
     expect.soft(findPrevious).not.toHaveBeenCalled();
     expect(terminal.getSelection()).toBe("manual");
+  });
+
+  it("stops the replaced emulator's pending Find refresh and clears its decorations", async () => {
+    const { search, startEmulator, terminal, write } = await setupFind();
+    expect(terminal.markers.length).toBeGreaterThan(0);
+    terminal.select(6, 0, 6);
+    const findPrevious = vi.spyOn(search, "findPrevious");
+    write("\r\noutput just before replacement");
+
+    await startEmulator();
+    expect.soft(terminal.markers).toHaveLength(0);
+    vi.advanceTimersByTime(200);
+    write("\r\noutput after replacement");
+    vi.advanceTimersByTime(200);
+
+    expect.soft(findPrevious).not.toHaveBeenCalled();
+    expect(terminal.getSelection()).toBe("manual");
+  });
+
+  it("clearing the emulator while Find is open stops the pending refresh", async () => {
+    const { find, search, terminal, view, write } = await setupFind();
+    expect(find[1].results).toBe("components.find.results");
+    expect(terminal.markers.length).toBeGreaterThan(0);
+    terminal.select(6, 0, 6);
+    expect(terminal.getSelection()).toBe("manual");
+    const findPrevious = vi.spyOn(search, "findPrevious");
+    write("\r\noutput just before clearing the emulator");
+
+    view["emulator"] = null;
+    expect.soft(find[1].results).toBe("");
+    expect.soft(terminal.markers).toHaveLength(0);
+
+    vi.advanceTimersByTime(201);
+    expect.soft(findPrevious).not.toHaveBeenCalled();
+    expect(terminal.getSelection()).toBe("manual");
+  });
+
+  it("ignores a Find results event from the replaced emulator", async () => {
+    const { find, search, startEmulator } = await setupFind();
+    await startEmulator();
+    const resultsBeforeEvent = find[1].results;
+
+    const onResults = vi.fn();
+    search.onDidChangeResults(onResults);
+    search.findNext("match", {
+      decorations: {
+        activeMatchColorOverviewRuler: "#00000000",
+        matchOverviewRuler: "#00000000",
+      },
+    });
+
+    expect(onResults).toHaveBeenCalledExactlyOnceWith({
+      resultCount: 1,
+      resultIndex: 0,
+    });
+    expect(find[1].results).toBe(resultsBeforeEvent);
+  });
+
+  it("ignores results from the current add-on after Find closes", async () => {
+    const { emulator, find, input, search, view } = await setupFind();
+    pressKey(input, "Escape");
+    expect(view["find"]).toBeNull();
+    expect(view["emulator"]).toBe(emulator);
+    // Give the outgoing props a value distinct from the stubbed results text.
+    find[1].results = "";
+
+    const onResults = vi.fn();
+    search.onDidChangeResults(onResults);
+    expect(() => {
+      search.findNext("match", {
+        decorations: {
+          activeMatchColorOverviewRuler: "#00000000",
+          matchOverviewRuler: "#00000000",
+        },
+      });
+      // xterm rethrows listener errors on a zero-delay timer.
+      vi.advanceTimersByTime(0);
+    }).not.toThrow();
+
+    expect(onResults).toHaveBeenCalledExactlyOnceWith({
+      resultCount: 1,
+      resultIndex: 0,
+    });
+    expect(find[1].results).toBe("");
+  });
+
+  it("keeps the new emulator's Find results when the old emulator disposes", async () => {
+    const { emulator, find, finishClose, input, startEmulator, write } =
+      await setupFind();
+    const close = vi.spyOn(emulator, "close");
+    const dispose = vi.spyOn(emulator.addons.disposer, "dispose");
+    const replacement = await startEmulator();
+    write("new match", replacement.terminal);
+    await typeQuery(input, "new");
+    expect(find[1].results).toBe("components.find.results");
+    expect(dispose).not.toHaveBeenCalled();
+
+    const closing = close.mock.results[0];
+    expect.assert(closing?.type === "return");
+    finishClose.resolve(undefined);
+    await closing.value;
+
+    expect(dispose).toHaveBeenCalledOnce();
+    expect(find[1].results).toBe("components.find.results");
+  });
+
+  it("resets Find results synchronously when replacing the emulator", async () => {
+    const { emulator, find, startEmulator, view } = await setupFind();
+    expect(find[1].results).toBe("components.find.results");
+    const close = emulator.close.bind(emulator);
+    const resultsAtClose = vi.fn(() => find[1].results);
+    vi.spyOn(emulator, "close").mockImplementationOnce(async (mustClose) => {
+      resultsAtClose();
+      await close(mustClose);
+    });
+
+    expect(await startEmulator()).not.toBe(emulator);
+
+    expect(resultsAtClose).toHaveReturnedWith("");
+    expect(view["find"]).toBe(find);
+    expect(find[1].results).toBe("");
   });
 });
 
