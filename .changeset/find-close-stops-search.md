@@ -1,0 +1,5 @@
+---
+"obsidian-terminal": patch
+---
+
+After Find is closed, the terminal no longer searches again each time output pauses. That search replaced the selection with a match and slowed long scrollback. (by [@janah01](https://github.com/janah01))

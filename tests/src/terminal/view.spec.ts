@@ -39,10 +39,19 @@ import {
 } from "obsidian";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { SearchAddon } from "@xterm/addon-search";
 import { SerializeAddon } from "@xterm/addon-serialize";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
-import { tick as svelteTick, unmount } from "svelte";
-import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
+import { flushSync, tick as svelteTick, unmount } from "svelte";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+  expect,
+  onTestFinished,
+  vi,
+} from "vitest";
 import { PluginLocales } from "../../../assets/locales.js";
 import type { TerminalPlugin } from "../../../src/main.js";
 import {
@@ -2425,6 +2434,228 @@ it("focuses the search box on the first Find and refocuses it on the next Find",
   expect(document.activeElement).not.toBe(input);
   view["startFind"]();
   expect(document.activeElement).toBe(input);
+});
+
+describe("closing terminal Find", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function pressKey(input: HTMLInputElement, key: string): void {
+    input.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+  }
+
+  async function typeQuery(
+    input: HTMLInputElement,
+    query: string,
+  ): Promise<void> {
+    input.value = query;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await svelteTick();
+  }
+
+  async function setupFind() {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    vi.spyOn(Element.prototype, "animate").mockImplementation(() => {
+      // Let Svelte finish the outro after same-turn input has been handled.
+      const animation = new Animation();
+      queueMicrotask(() => {
+        animation.finish();
+      });
+      return animation;
+    });
+    const { context } = makeTerminalContext();
+    const { view } = makeTerminalLeaf(context);
+    const terminal = new Terminal({ allowProposedApi: true });
+    const search = new SearchAddon();
+    onTestFinished(() => {
+      view.unload();
+      terminal.dispose();
+      view.contentEl.remove();
+    });
+
+    await view["onOpen"]();
+    document.body.append(view.contentEl);
+    terminal.open(view.contentEl);
+    terminal.loadAddon(search);
+    // Keep xterm and Find real, without starting a shell.
+    vi.spyOn(TerminalView, "EMULATOR").mockImplementation(function () {
+      Object.assign(this, {
+        addons: { search },
+        close: vi.fn().mockResolvedValue(undefined),
+        terminal,
+      });
+    });
+    view["emulator"] = new TerminalView.EMULATOR(
+      view.contentEl,
+      vi.fn(() => pseudoterminal()),
+    );
+
+    function write(data: string): void {
+      terminal.write(data);
+      vi.advanceTimersByTime(0);
+    }
+
+    async function openFind(): Promise<HTMLInputElement> {
+      view["startFind"]();
+      await svelteTick();
+      const input = view.contentEl.querySelector(".document-search-input");
+      expect.assert(input instanceof HTMLInputElement);
+      return input;
+    }
+
+    write("match manual");
+    const input = await openFind();
+    await typeQuery(input, "match");
+    expect(terminal.getSelection()).toBe("match");
+    return { input, openFind, search, terminal, view, write };
+  }
+
+  it.for([
+    { path: "the close button", pendingWrite: false },
+    { path: "Escape", pendingWrite: true },
+    { path: "view unload", pendingWrite: true },
+  ])(
+    "stops refreshing search matches after $path",
+    async ({ path, pendingWrite }) => {
+      const { input, search, terminal, view, write } = await setupFind();
+      expect(terminal.markers.length).toBeGreaterThan(0);
+
+      const findPrevious = vi.spyOn(search, "findPrevious");
+      write("\r\noutput with Find open");
+      vi.advanceTimersByTime(200);
+      expect(findPrevious).toHaveBeenCalledOnce();
+      findPrevious.mockClear();
+
+      terminal.select(6, 0, 6);
+      expect(terminal.getSelection()).toBe("manual");
+      if (pendingWrite) write("\r\noutput just before closing Find");
+      const clearDecorations = vi.spyOn(search, "clearDecorations");
+      if (path === "view unload") {
+        view.contentEl.remove();
+        view.unload();
+        expect.soft(view.contentEl.contains(input)).toBe(false);
+      } else if (path === "Escape") {
+        pressKey(input, "Escape");
+      } else {
+        const close = view.contentEl.querySelector(
+          ".document-search-close-button",
+        );
+        expect.assert(close instanceof HTMLButtonElement);
+        close.click();
+      }
+
+      expect.soft(clearDecorations).toHaveBeenCalledExactlyOnceWith();
+      // Give an already queued refresh time to fire before any further writes.
+      vi.advanceTimersByTime(200);
+      write("\r\noutput after closing Find");
+      vi.advanceTimersByTime(200);
+
+      expect.soft(findPrevious).not.toHaveBeenCalled();
+      expect.soft(terminal.getSelection()).toBe("manual");
+      expect(terminal.markers).toHaveLength(0);
+    },
+  );
+
+  it("selects a match again after reopening Find", async () => {
+    const { input, openFind, terminal } = await setupFind();
+    terminal.select(6, 0, 6);
+    pressKey(input, "Escape");
+    // Svelte 5.59 removes a component unmounted with `outro` a few microtasks
+    // after `tick()`, still before the next frame.
+    await svelteTick();
+    await microtasks();
+    expect(input.isConnected).toBe(false);
+    expect(terminal.getSelection()).toBe("manual");
+
+    const reopenedInput = await openFind();
+    await typeQuery(reopenedInput, "match");
+    expect(terminal.getSelection()).toBe("match");
+  });
+
+  it("ignores input from the outgoing Find bar after reopening", async () => {
+    const { input, search, terminal, view } = await setupFind();
+    const outgoing = view["find"];
+    expect.assert(outgoing);
+
+    pressKey(input, "Escape");
+    expect(view["find"]).toBeNull();
+    expect(input.isConnected).toBe(true);
+
+    view["startFind"]();
+    const reopened = view["find"];
+    expect.assert(reopened);
+    expect(reopened).not.toBe(outgoing);
+    // Initialize the new bar before the outgoing animation's microtasks run.
+    flushSync();
+    expect(input.isConnected).toBe(true);
+    const reopenedInput = Array.from(
+      view.contentEl.querySelectorAll(".document-search-input"),
+    ).find((candidate) => candidate !== input);
+    expect.assert(reopenedInput instanceof HTMLInputElement);
+
+    pressKey(input, "Escape");
+    expect(view["find"]).toBe(reopened);
+    expect(reopenedInput.isConnected).toBe(true);
+    expect(document.activeElement).toBe(reopenedInput);
+
+    terminal.select(6, 0, 6);
+    const clearDecorations = vi.fn(search.clearDecorations.bind(search));
+    const findNext = vi.fn(search.findNext.bind(search));
+    const findPrevious = vi.fn(search.findPrevious.bind(search));
+    Object.assign(search, { clearDecorations, findNext, findPrevious });
+
+    // A bar is open, so only the identity check stops the old bar's Enter.
+    pressKey(input, "Enter");
+    const typing = typeQuery(input, "mat");
+    // Svelte pauses outgoing effects, so exercise the stale callback directly.
+    const { onParamsChanged } = outgoing[1];
+    expect.assert(onParamsChanged);
+    onParamsChanged({
+      caseSensitive: false,
+      findText: input.value,
+      regex: false,
+      wholeWord: false,
+    });
+    await typing;
+
+    expect.soft(clearDecorations).not.toHaveBeenCalled();
+    expect.soft(findNext).not.toHaveBeenCalled();
+    expect.soft(findPrevious).not.toHaveBeenCalled();
+    expect(terminal.getSelection()).toBe("manual");
+  });
+
+  it("ignores Enter while Find is sliding out after Escape", async () => {
+    const { input, search, terminal, write } = await setupFind();
+    const findNext = vi.spyOn(search, "findNext");
+    const findPrevious = vi.spyOn(search, "findPrevious");
+    terminal.select(6, 0, 6);
+
+    pressKey(input, "Escape");
+    expect(document.activeElement).toBe(input);
+    pressKey(input, "Enter");
+    await svelteTick();
+    write("\r\noutput after the Find outro");
+    vi.advanceTimersByTime(200);
+
+    expect.soft(findNext).not.toHaveBeenCalled();
+    expect.soft(findPrevious).not.toHaveBeenCalled();
+    expect(terminal.getSelection()).toBe("manual");
+  });
+
+  it("cancels the pending refresh when the query is cleared", async () => {
+    const { input, search, terminal, write } = await setupFind();
+    write("\r\noutput before clearing the query");
+    vi.advanceTimersByTime(100);
+    await typeQuery(input, "");
+    expect(terminal.getSelection()).toBe("");
+    terminal.select(6, 0, 6);
+    const findPrevious = vi.spyOn(search, "findPrevious");
+
+    vi.advanceTimersByTime(100);
+    expect.soft(findPrevious).not.toHaveBeenCalled();
+    expect(terminal.getSelection()).toBe("manual");
+  });
 });
 
 describe("TerminalView focus", () => {
