@@ -4445,19 +4445,30 @@ describe("Unix pseudoterminal", () => {
       try {
         fixture.pty.onForegroundProgram(early);
         // The clear report waits for the release below. On a timer it could
-        // land before a poll saw the first report alone.
-        await vi.waitFor(() => {
-          expect(early).toHaveBeenCalledTimes(1);
-        });
+        // land before a poll saw the first report alone. The longer timeout
+        // is for a stand-in that starts slowly on a busy machine.
+        await vi.waitFor(
+          () => {
+            expect(early).toHaveBeenCalledTimes(1);
+          },
+          { timeout: 5_000 },
+        );
         const late = vi.fn(),
           off = fixture.pty.onForegroundProgram(late);
         expect(late.mock.calls).toEqual([[{ argv: ["mysql", SECRET] }]]);
         off();
         (await fixture.pty.shell).stdin.write("\n");
-        await vi.waitFor(() => {
-          expect(early).toHaveBeenCalledTimes(2);
-        });
+        await vi.waitFor(
+          () => {
+            expect(early).toHaveBeenCalledTimes(2);
+          },
+          { timeout: 5_000 },
+        );
         expect(early).toHaveBeenLastCalledWith({ argv: [] });
+        // The latest report is the clear one, not the first one kept.
+        const fresh = vi.fn();
+        fixture.pty.onForegroundProgram(fresh)();
+        expect(fresh.mock.calls).toEqual([[{ argv: [] }]]);
         expect(late).toHaveBeenCalledTimes(1);
       } finally {
         await fixture.stop();
