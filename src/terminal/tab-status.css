@@ -93,7 +93,8 @@
 /*
  * A rendered tile is a square with a raised border. Its face is the same in
  * both themes; the border is what differs (gunmetal in a dark theme, pale
- * silver in a light one). It stands on a soft shadow in both.
+ * silver in a light one). It stands on a soft shadow in both. When a program
+ * logo fills the white face, the icon's own markup rounds its corners.
  */
 .tts .tts-skin-light {
   display: none;
@@ -105,15 +106,6 @@
 
 .tts:is(.theme-light *) .tts-skin-light {
   display: inline;
-}
-
-/*
- * A program's logo stands on a tile with a white face (`tab-program-icons.ts`).
- * A logo with a ground of its own fills the face: its corners follow the
- * face's (the tile's radius less its border, in units).
- */
-.tts .tts-face-icon {
-  clip-path: inset(0 round 3.05px);
 }
 
 /*

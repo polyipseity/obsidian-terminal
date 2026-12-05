@@ -4,7 +4,8 @@
  * own tile around a paper-white face. The logo stands on the face where the
  * prompt would be. The border, the glow around the tile and the marks on
  * its corner are the plugin's own: a mark stands on the corner, over the
- * logo, and the logo stays where it is, whatever the status.
+ * logo, and the logo stays where it is, whatever the status. When the logo
+ * fills the face, its image rounds its own corners to match.
  *
  * The icon follows the rules of `tab-icons.ts`: no `id`, nothing that points
  * at one. A logo is an `<image>` with a data URI (`tab-faces.ts`), a
@@ -26,9 +27,8 @@ import { TAB_PROGRAM_TILE } from "./tab-skins.js";
 export const PROGRAM_ICON_ROOT_CLASS = "tts tts-set-face";
 
 /**
- * The classes of the logo's image, by how it fits. The stylesheet addresses
- * the second of a pair: an icon with a ground of its own has its corners
- * rounded to the face's.
+ * The classes of the logo's image, by how it fits. A cover image also
+ * carries the rounding for the face's corners.
  */
 export const PROGRAM_ICON_FACE_CLASSES = Object.freeze({
   contain: "tts-face tts-face-mark",
@@ -61,8 +61,7 @@ export interface ProgramIconFaceBox {
  * The box a logo fills, in 24-unit coordinates. A mark stands around the
  * middle of the tile, as wide as its `size` brought to this tile's face
  * (`PROGRAM_ICON_FACE_SCALE`). An icon with a ground of its own fills the
- * face, from the inside of the tile's border; the stylesheet rounds its
- * corners to the face's.
+ * face from the inside of the tile's border. Its image rounds the corners.
  *
  * @param name the program
  * @returns where its image is drawn
@@ -91,7 +90,7 @@ export function programIconFaceBox(name: TabFaceName): ProgramIconFaceBox {
 
 /**
  * The corner radius of the tile's face, in units: the tile's, less its
- * border. `tab-status.css` rounds an icon that fills the face to it.
+ * border. A logo that fills the face uses this radius in its own markup.
  */
 export function programIconFaceCorner(): number {
   const { border, radius } = TAB_PROGRAM_TILE;
@@ -112,6 +111,12 @@ export function composeProgramIcon(name: TabFaceName): string {
     { size, x, y } = TAB_ICON_TILE_BOX,
     corner = TAB_PROGRAM_TILE.radius * size,
     box = programIconFaceBox(name),
+    // This SVG presentation attribute rounds the logo wherever the icon is drawn.
+    // A stylesheet rule setting clip-path on the image takes precedence.
+    clip =
+      fit === "cover"
+        ? ` clip-path="inset(0 round ${num(programIconFaceCorner())}px)"`
+        : "",
     /** The tile's outline, `grow` outside it and `down` below it, as an open tag. */
     shape = (grow: number, down: number): string =>
       `<rect x="${num(x - grow)}" y="${num(y - grow + down)}" width="${num(size + 2 * grow)}" height="${num(size + 2 * grow)}" rx="${num(corner + grow)}"`,
@@ -124,7 +129,7 @@ export function composeProgramIcon(name: TabFaceName): string {
     `<g class="tts-skin-drop" stroke="none" fill="black">${shape(0.4, 0.7)} opacity=".06"/>${shape(0, 0.6)} opacity=".12"/></g>`,
     image("dark"),
     image("light"),
-    `<image class="${PROGRAM_ICON_FACE_CLASSES[fit]}" x="${num(box.x)}" y="${num(box.y)}" width="${num(box.size)}" height="${num(box.size)}" href="${href}"/>`,
+    `<image class="${PROGRAM_ICON_FACE_CLASSES[fit]}" x="${num(box.x)}" y="${num(box.y)}" width="${num(box.size)}" height="${num(box.size)}"${clip} href="${href}"/>`,
     "</g>",
     tabIconMarks(),
     "</g>",
