@@ -40,9 +40,15 @@ export namespace Experiment {
 }
 
 /** Every experiment of this version. One line each. */
-export const EXPERIMENTS = deepFreeze([]) satisfies readonly Experiment[];
+export const EXPERIMENTS = deepFreeze([
+  {
+    applies: "live",
+    feedback: "https://github.com/polyipseity/obsidian-terminal/issues",
+    id: "smoothResize",
+  },
+]) satisfies readonly Experiment[];
 
-/** `never` while the registry is empty. */
+/** The ids accepted by this version's settings and feature gates. */
 export type ExperimentId = (typeof EXPERIMENTS)[number]["id"];
 
 /** The stored flags: a key is present, with `true`, only for an experiment that is on. */

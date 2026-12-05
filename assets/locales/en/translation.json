@@ -414,6 +414,13 @@
       "newTerminals": "Applies to terminals opened after the change.",
       "restart": "Restart Obsidian to apply the change."
     },
+    "experimental-features": {
+      "smoothResize": {
+        "effect": "The terminal text follows the pane during a drag, except on Windows and with the canvas renderer, where it still moves every 100 ms. On macOS and Linux, when only the width changes, programs that draw the full screen, such as editors and pagers, get the new width once the pane stops moving; other programs, and every height change, get the new size every 100 ms, as without this option.",
+        "name": "Smooth resize",
+        "risk": "Resizing uses more main-thread time during a drag (4–6 times as much in measurements on macOS, with short lines in the scrollback). On macOS and Linux, when only the width changes, a full-screen program keeps its old, cut-off picture until the pane stops moving."
+      }
+    },
     "experimental-feedback": "Send feedback",
     "experimental-risk": "Known risk: {{risk}}",
     "expose-internal-modules": "Expose internal modules",

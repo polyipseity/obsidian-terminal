@@ -1769,6 +1769,138 @@ export class FollowThemeAddon implements ITerminalAddon {
   }
 }
 
+function privateMember(value: unknown, key: string): unknown {
+  if (typeof value !== "object" || value === null) return undefined;
+  try {
+    return Reflect.get(value, key);
+  } catch {
+    return undefined;
+  }
+}
+
+interface ResizePaintDebouncer {
+  readonly _animationFrame?: number;
+  readonly _coreBrowserService: {
+    readonly window: Pick<Window, "cancelAnimationFrame">;
+  };
+  _innerRefresh(): void;
+  addRefreshCallback(callback: FrameRequestCallback): number;
+  refresh(
+    start: number | undefined,
+    end: number | undefined,
+    rows: number,
+  ): void;
+}
+
+function isResizePaintDebouncer(value: unknown): value is ResizePaintDebouncer {
+  const frame = privateMember(value, "_animationFrame"),
+    browser = privateMember(value, "_coreBrowserService");
+  return (
+    (frame === undefined || typeof frame === "number") &&
+    typeof privateMember(value, "_innerRefresh") === "function" &&
+    typeof privateMember(value, "refresh") === "function" &&
+    typeof privateMember(value, "addRefreshCallback") === "function" &&
+    typeof privateMember(
+      privateMember(browser, "window"),
+      "cancelAnimationFrame",
+    ) === "function"
+  );
+}
+
+/** Flush only xterm's queued paint, respecting hidden panes and synchronized output.
+ * Revisit both hooks when upgrading past xterm 6.0 and WebGL 0.19 (xterm.js#5529). */
+function queuedResizePaint(terminal: Terminal) {
+  const service = privateMember(
+      privateMember(terminal, "_core"),
+      "_renderService",
+    ),
+    debouncer = privateMember(service, "_renderDebouncer");
+  if (!isResizePaintDebouncer(debouncer)) return undefined;
+
+  // Both entry points request a frame only when none is pending. A coalesced
+  // refresh after a window change still belongs to the window that queued it.
+  // A frame already pending at installation has no known owner; let xterm run it.
+  let owner: Pick<Window, "cancelAnimationFrame"> | undefined;
+  const rememberWindow =
+    <Args extends unknown[], Result>(next: (...args: Args) => Result) =>
+    (...args: Args): Result => {
+      if (debouncer._animationFrame === undefined)
+        owner = debouncer._coreBrowserService.window;
+      return next.call(debouncer, ...args);
+    };
+  let unhookRefresh: () => void = noop,
+    unhookCallback: () => void;
+  try {
+    unhookRefresh = around(debouncer, { refresh: rememberWindow });
+    unhookCallback = around(debouncer, { addRefreshCallback: rememberWindow });
+  } catch {
+    unhookRefresh();
+    return undefined;
+  }
+  return {
+    paint: (): void => {
+      const pending = debouncer._animationFrame,
+        win = owner;
+      if (
+        pending === undefined ||
+        !win ||
+        privateMember(service, "_isPaused") === true
+      )
+        return;
+      win.cancelAnimationFrame(pending);
+      try {
+        debouncer._innerRefresh();
+      } catch (error) {
+        activeSelf(terminal.element).console.debug(error);
+        terminal.refresh(0, terminal.rows - 1);
+      }
+    },
+    stop: (): void => {
+      unhookRefresh();
+      unhookCallback();
+    },
+  };
+}
+
+interface WebglCanvasRenderer {
+  readonly _canvas: { readonly width: number; readonly height: number };
+  _setCanvasDevicePixelDimensions(width: number, height: number): void;
+}
+
+function hasCanvasResize(value: unknown): value is WebglCanvasRenderer {
+  const canvas = privateMember(value, "_canvas");
+  return (
+    typeof privateMember(value, "_setCanvasDevicePixelDimensions") ===
+      "function" &&
+    typeof privateMember(canvas, "width") === "number" &&
+    typeof privateMember(canvas, "height") === "number"
+  );
+}
+
+function watchWebglCanvas(
+  addon: WebglAddon,
+  paint: () => void,
+): (() => void) | undefined {
+  const renderer = privateMember(addon, "_renderer");
+  if (!hasCanvasResize(renderer)) return undefined;
+  try {
+    const canvas = renderer._canvas;
+    return around(renderer, {
+      _setCanvasDevicePixelDimensions: (next) =>
+        function (this: WebglCanvasRenderer, width, height) {
+          const beforeWidth = canvas.width,
+            beforeHeight = canvas.height;
+          next.call(this, width, height);
+          if (canvas.width !== beforeWidth || canvas.height !== beforeHeight)
+            paint();
+        },
+    });
+  } catch {
+    // A read-only method can still serve xterm's ordinary queued paint.
+    return undefined;
+  }
+}
+
 interface WebglLoss {
   readonly pane: WeakRef<RendererAddon>;
   readonly at: number;
@@ -1803,6 +1935,7 @@ export class RendererAddon implements ITerminalAddon {
   public renderer: CanvasAddon | WebglAddon | null = null;
   readonly #pane = new WeakRef<RendererAddon>(this);
   #terminal: Terminal | null = null;
+  #rendererChanged?: () => void;
   // A shown pane gets one immediate retry per burst of context losses.
   #visibility: "hidden" | "shown" | "retried" = "hidden";
   // When the pane was last hidden, or made if it has not been shown yet. At a
@@ -1821,6 +1954,70 @@ export class RendererAddon implements ITerminalAddon {
     protected readonly canvasSupplier: () => CanvasAddon,
     protected readonly webglSupplier: () => WebglAddon,
   ) {}
+
+  /** Installs both resize paints and reports the renderer that actually loaded.
+   * An unsupported private layout selects the ordinary resize path. */
+  public watchResize(
+    changed: (mode: RendererAddon.RendererOption | undefined) => void,
+    paintResize?: (paint: () => void) => void,
+  ): () => void {
+    const terminal = this.#terminal,
+      queue = terminal && queuedResizePaint(terminal);
+    if (!terminal || !queue) return noop;
+    const paint = (): void => {
+      if (paintResize) paintResize(queue.paint);
+      else queue.paint();
+    };
+    let unhook: (() => void) | undefined,
+      mode: RendererAddon.RendererOption | undefined;
+    const attach = (): void => {
+      unhook?.();
+      unhook = undefined;
+      const addon = this.renderer;
+      if (addon && "onContextLoss" in addon) {
+        unhook = watchWebglCanvas(addon, paint);
+        mode = unhook ? "webgl" : undefined;
+      } else {
+        mode = addon ? "canvas" : "dom";
+      }
+      changed(mode);
+    };
+    // xterm can queue more work after firing onResize. Flush after resize returns.
+    let unhookGrid: () => void;
+    try {
+      unhookGrid = around(terminal, {
+        resize: (next) =>
+          function (this: Terminal, cols, rows) {
+            const oldCols = this.cols,
+              oldRows = this.rows;
+            next.call(this, cols, rows);
+            if (
+              mode !== undefined &&
+              (this.cols !== oldCols || this.rows !== oldRows)
+            )
+              paint();
+          },
+      });
+    } catch {
+      queue.stop();
+      return noop;
+    }
+    try {
+      attach();
+    } catch (error) {
+      unhookGrid();
+      unhook?.();
+      queue.stop();
+      throw error;
+    }
+    this.#rendererChanged = attach;
+    return () => {
+      this.#rendererChanged = undefined;
+      unhookGrid();
+      unhook?.();
+      queue.stop();
+    };
+  }
 
   public use(renderer: RendererAddon.RendererOption): void {
     this.#retryWebglOnShow = false;
@@ -1875,6 +2072,7 @@ export class RendererAddon implements ITerminalAddon {
         } catch (error) {
           activeSelf(element).console.warn(error);
           this.#load("dom");
+          return;
         }
         break;
       case "webgl": {
@@ -1884,7 +2082,7 @@ export class RendererAddon implements ITerminalAddon {
           // make Chromium evict another context. It takes one when shown.
           this.#load("canvas");
           this.#retryWebglOnShow = true;
-          break;
+          return;
         }
         try {
           const renderer0 = this.webglSupplier(),
@@ -1913,10 +2111,17 @@ export class RendererAddon implements ITerminalAddon {
         } catch (error) {
           activeSelf(element).console.warn(error);
           this.#load("canvas");
+          return;
         }
         break;
       }
       // No default
+    }
+    // Explicit switches and context recovery both replace the watched renderer.
+    try {
+      this.#rendererChanged?.();
+    } catch (error) {
+      activeSelf(element).console.debug(error);
     }
   }
 
@@ -2172,7 +2377,8 @@ export class RendererAddon implements ITerminalAddon {
   }
 }
 export namespace RendererAddon {
-  export const RENDERER_OPTIONS = deepFreeze(["dom", "canvas", "webgl"]);
+  export const RENDERER_OPTIONS: readonly ["dom", "canvas", "webgl"] =
+    deepFreeze(["dom", "canvas", "webgl"]);
   export type RendererOption = (typeof RENDERER_OPTIONS)[number];
 }
 

@@ -6,6 +6,8 @@ import { readFile, readdir } from "node:fs/promises";
 import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { EXPERIMENTS, isExperimentEnabled } from "../../src/experiments.js";
+import { Settings } from "../../src/settings-data.js";
 
 const SRC = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "src"),
   // The registry and gate, the fixer's caller, and the settings section.
@@ -28,6 +30,23 @@ const SRC = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "src"),
 function withoutGateImports(source: string): string {
   return source.replace(GATE_SPECIFIER, "");
 }
+
+describe("Smooth resize settings", () => {
+  it("opts in only when the saved flag is true", () => {
+    expect(EXPERIMENTS.map(({ id }) => id)).toContain("smoothResize");
+    for (const raw of [{}, { experiments: { smoothResize: false } }]) {
+      expect(isExperimentEnabled(Settings.fix(raw).value, "smoothResize")).toBe(
+        false,
+      );
+    }
+    expect(
+      isExperimentEnabled(
+        Settings.fix({ experiments: { smoothResize: true } }).value,
+        "smoothResize",
+      ),
+    ).toBe(true);
+  });
+});
 
 describe("src/experiments.ts as the single entrance", () => {
   it("only the settings code touches the stored flags", async () => {

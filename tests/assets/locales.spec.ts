@@ -2,6 +2,7 @@ import { createI18n } from "@polyipseity/obsidian-plugin-library";
 import { createInstance } from "i18next";
 import { describe, it, expect } from "vitest";
 import { PluginLocales } from "../../assets/locales.js";
+import { EXPERIMENTS } from "../../src/experiments.js";
 
 describe("PluginLocales", () => {
   it("exports defaults from library and namespaces", () => {
@@ -284,11 +285,12 @@ describe("PluginLocales", () => {
   });
 
   it("has no words left for the removed tab rows or for the experiment they were, in any locale", async () => {
-    // The icon set, size, motion and preview rows, the rows removed before
-    // them, and the experiment that Program status was.
+    // Keep retired rows and literal dotted keys out of settings. Nested
+    // experiment texts must match the registry in every language.
+    const experimentIds = EXPERIMENTS.map(({ id }) => id).sort();
     const removed = [
       "experimental-description",
-      "experimental-features",
+      "experimental-features.tabStatus",
       "tab-icon-set",
       "tab-icon-set-description",
       "tab-icon-set-options",
@@ -313,6 +315,10 @@ describe("PluginLocales", () => {
       for (const key of removed) {
         expect(settings, `${language} ${key}`).not.toHaveProperty([key]);
       }
+      expect(
+        Object.keys(settings["experimental-features"]).sort(),
+        language,
+      ).toEqual(experimentIds);
       expect(
         Object.keys(settings)
           .filter((key) => key.startsWith("tab-"))

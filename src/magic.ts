@@ -81,6 +81,12 @@ export const CHECK_EXECUTABLE_WAIT = 5,
    * window where xterm and the PTY disagree about the width.
    */
   TERMINAL_PTY_RESIZE_WAIT = 0.1,
+  /** Seconds of unchanged alternate-screen width before telling the PTY. */
+  TERMINAL_PTY_SETTLE_WAIT = 0.15,
+  /** A Unix program must observe the temporary height before we restore it.
+   * A printing program can take longer to handle SIGWINCH. */
+  TERMINAL_PTY_REDRAW_WAIT = 0.06,
+  TERMINAL_PTY_REDRAW_WAIT_BUSY = 0.25,
   /*
    * Delay after workspace layout-ready before booting a spare ConPTY host,
    * so the spare competes less with vault startup for CPU.

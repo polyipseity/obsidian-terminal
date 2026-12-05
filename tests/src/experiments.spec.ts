@@ -2,8 +2,7 @@
  * Unit tests for `src/experiments.ts`: the fixer of the stored flags, the gate
  * and the pairing of experiments with their texts.
  *
- * The registry is empty, so every test passes fixture experiments as
- * arguments. The two tests that walk the real registry guard later entries.
+ * Fixture experiments exercise the gate independently of the current registry.
  */
 import {
   AbstractSettingsManager,
