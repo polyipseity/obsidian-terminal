@@ -1249,10 +1249,9 @@ export abstract class PluginSettingTab {
 
 export class Component {
   private loaded = false;
-  private children: Component[] = [];
-  private callbacks: Array<() => void> = [];
-  private eventRefs: EventRef[] = [];
-  private intervals: number[] = [];
+  private readonly children: Component[] = [];
+  private readonly callbacks: Array<() => void> = [];
+  private readonly eventRefs: EventRef[] = [];
 
   load(): void {
     if (!this.loaded) {
@@ -1264,22 +1263,16 @@ export class Component {
   onload(): void {}
 
   unload(): void {
-    if (this.loaded) {
-      this.onunload();
-      this.callbacks.forEach((cb) => {
-        cb();
-      });
-      this.callbacks = [];
-      this.eventRefs = [];
-      this.intervals.forEach((id) => {
-        window.clearInterval(id);
-      });
-      this.intervals = [];
-      this.children.forEach((child) => {
-        child.unload();
-      });
-      this.loaded = false;
+    if (!this.loaded) return;
+    this.loaded = false;
+    while (this.children.length > 0) {
+      this.children.pop()?.unload();
     }
+    while (this.callbacks.length > 0) {
+      this.callbacks.pop()?.();
+    }
+    this.eventRefs.length = 0;
+    this.onunload();
   }
 
   onunload(): void {}
@@ -1329,7 +1322,9 @@ export class Component {
   }
 
   registerInterval(id: number): number {
-    this.intervals.push(id);
+    this.register(() => {
+      window.clearInterval(id);
+    });
     return id;
   }
 
