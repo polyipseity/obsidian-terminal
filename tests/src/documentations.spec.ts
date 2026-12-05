@@ -26,7 +26,7 @@
  * not support — the stub keeps tests hermetic without coupling them to the
  * activeSelf internals.
  */
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 const { openExternalSpy } = vi.hoisted(() => ({
   openExternalSpy: vi.fn<(win: unknown, url: string) => void>(),
@@ -249,13 +249,22 @@ describe("src/documentations.ts", () => {
       // renderInstalledPlugin renders a node with no heart icon — unlike the
       // brokenDonateView helper it does not throw, so donate() reaches the
       // second warning and the inner throw before the revealPrivateFilter fallback.
+      const frame = document.body.appendChild(document.createElement("iframe"));
+      onTestFinished(() => {
+        frame.remove();
+      });
+      const popout = frame.contentDocument;
+      if (!popout) throw new Error("Missing pop-out document");
+      const renderInstalledPlugin = vi.fn(
+        (_manifest: unknown, div: HTMLElement) => {
+          div.appendChild(popout.createElement("span"));
+        },
+      );
       const communityPluginsTab = {
         id: "community-plugins",
-        containerEl: self.document.createElement("div"),
-        installedPlugins: { listEl: self.document.createElement("ul") },
-        renderInstalledPlugin(_manifest: unknown, div: HTMLElement): void {
-          div.appendChild(self.document.createElement("span"));
-        },
+        containerEl: popout.createElement("div"),
+        installedPlugins: { listEl: popout.createElement("ul") },
+        renderInstalledPlugin,
       };
 
       expect(() => {
@@ -271,6 +280,10 @@ describe("src/documentations.ts", () => {
         );
       }).not.toThrow();
 
+      const rendered = renderInstalledPlugin.mock.calls[0]?.[1];
+      expect(rendered?.ownerDocument === popout).toBe(true);
+      expect(rendered?.parentNode).toBeNull();
+      expect(rendered?.isConnected).toBe(false);
       // First warn: primary listEl path. Second warn: deprecated path also
       // fails. Third warn: revealPrivateFilter's catch warning.
       expect(warnSpy).toHaveBeenCalledTimes(3);

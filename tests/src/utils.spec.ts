@@ -1,12 +1,12 @@
 /**
- * Unit tests for `src/utils.ts`: `setSettingDesc` in the main window and in a
+ * Unit tests for the DOM helpers in `src/utils.ts` in the main window and in a
  * second window. An iframe's document stands in for the Settings window that
  * Obsidian 1.14.4 shows the plugin settings in.
  */
 import { createChildElement } from "@polyipseity/obsidian-plugin-library";
 import { Setting } from "obsidian";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { setSettingDesc } from "../../src/utils.js";
+import { createDetachedElement, setSettingDesc } from "../../src/utils.js";
 
 /**
  * A row made in the main window, as Obsidian makes the settings tab's rows
@@ -39,10 +39,25 @@ function rowShownIn(where: string): {
   return { row, shownIn };
 }
 
+afterEach(() => {
+  document.body.replaceChildren();
+});
+
+describe("createDetachedElement", () => {
+  it("creates a parentless element in the supplied window's document", () => {
+    const popout = windowDocument("pop-out"),
+      element = createDetachedElement(popout, "span");
+    expect(element.ownerDocument === popout).toBe(true);
+    expect(element.parentNode).toBeNull();
+    expect(element.isConnected).toBe(false);
+    expect(element.localName).toBe("span");
+    expect(element.getRootNode()).toBe(element);
+  });
+});
+
 describe("setSettingDesc", () => {
   afterEach(() => {
     vi.restoreAllMocks();
-    document.body.replaceChildren();
   });
 
   it.each(["main", "Settings"])(

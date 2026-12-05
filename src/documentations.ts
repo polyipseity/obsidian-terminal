@@ -15,11 +15,12 @@ import {
   typedKeys,
 } from "@polyipseity/obsidian-plugin-library";
 import semverLt from "semver/functions/lt.js";
-import { MarkOptional } from "ts-essentials";
+import type { MarkOptional } from "ts-essentials";
 import changelogMd from "../CHANGELOG.md";
 import readmeMd from "../README.md";
 import { DOMClasses2 } from "./magic.js";
 import type { TerminalPlugin } from "./main.js";
+import { createDetachedElement } from "./utils.js";
 
 export const DOCUMENTATIONS = deepFreeze({
   async changelog(
@@ -85,7 +86,7 @@ export const DOCUMENTATIONS = deepFreeze({
             // caller-supplied detached element; the heart icon was then queried from
             // that subtree and clicked. This API was removed since at least Obsidian 1.12.7.
 
-            div = ownerDocument.createElement("div");
+            div = createDetachedElement(ownerDocument, "div");
             // eslint-disable-next-line eslint-comments/no-restricted-disable -- see below
             // eslint-disable-next-line @typescript-eslint/no-deprecated -- needed for older Obsidian compat
             if (tab.renderInstalledPlugin) {
