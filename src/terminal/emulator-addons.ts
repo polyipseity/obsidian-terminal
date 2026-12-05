@@ -1430,13 +1430,17 @@ export class FollowThemeAddon implements ITerminalAddon {
       doUpdate = (): void => {
         this.#update();
       },
+      // After Obsidian changes the styles of its main window
+      doFollow = (): void => {
+        this.#updateOnceRelayed();
+      },
       // Keep in sync with app CSS/theme changes (`css-change`, no throttling),
       // with tabs moving between panes (`layout-change`), which can put the
       // terminal on another background, and with moves to another window.
       // Obsidian runs `onWindowMigrated` on an animation that `app.css`
       // defines, so the new window's styles have applied by then.
       // Obsidian already takes care of system-level theme changes
-      cssRef = workspace.on("css-change", doUpdate),
+      cssRef = workspace.on("css-change", doFollow),
       layoutRef = workspace.on("layout-change", () => {
         this.#updateIfMoved();
       }),
@@ -1459,7 +1463,7 @@ export class FollowThemeAddon implements ITerminalAddon {
               ...args: Parameters<typeof next>
             ): ReturnType<typeof next> {
               next.apply(this, args);
-              doUpdate();
+              doFollow();
             };
           },
         });
@@ -1535,6 +1539,30 @@ export class FollowThemeAddon implements ITerminalAddon {
       foreground: next.foreground,
       selectionBackground: next.selectionBackground,
     };
+  }
+
+  /**
+   * After Obsidian changes the styles of its main window (theme classes and
+   * variables on `body`, the theme's and snippets' `<style>` elements):
+   * derives the theme once the terminal's window has the change.
+   *
+   * Obsidian makes the change in the main window and fires `css-change` (or
+   * returns from `setAccentColor`) at once. A pop-out window gets the change
+   * a microtask later, from a `MutationObserver` that Obsidian keeps for it,
+   * so its styles still hold the old values while the event runs. The
+   * observer's callback is queued by the change itself, before the event
+   * fires, so a microtask queued here runs after it, and before the next
+   * frame.
+   */
+  #updateOnceRelayed(): void {
+    // The main window, which the plugin runs in, has the change already.
+    if (this.element.ownerDocument.defaultView === window) {
+      this.#update();
+      return;
+    }
+    queueMicrotask(() => {
+      this.#update();
+    });
   }
 
   /**
