@@ -4300,6 +4300,21 @@ describe("Unix pseudoterminal", () => {
       ].join("\n");
     }
 
+    /**
+     * A stand-in proxy that writes `first` to descriptor 4 at once and `next`
+     * only once its input gets a byte, so the test decides when `next` comes.
+     */
+    function releasedWriterScript(first: string, next: string): string {
+      return [
+        'const fs = require("node:fs");',
+        `try { fs.writeSync(4, ${JSON.stringify(first)} + "\\n"); } catch {}`,
+        'process.stdin.once("data", () => {',
+        `  try { fs.writeSync(4, ${JSON.stringify(next)} + "\\n"); } catch {}`,
+        "});",
+        "setInterval(() => {}, 1000);",
+      ].join("\n");
+    }
+
     interface UnixFixture {
       readonly pty: InstanceType<
         typeof Pseudoterminal.PLATFORM_PSEUDOTERMINALS.darwin
@@ -4424,11 +4439,13 @@ describe("Unix pseudoterminal", () => {
     it("tells a late listener the latest report at once, then stops on unsubscribe", async () => {
       const spies = consoleSpies(),
         early = vi.fn(),
-        fixture = unixFixture(writerScript([PROGRAM_LINE, "", CLEAR_LINE]), {
+        fixture = unixFixture(releasedWriterScript(PROGRAM_LINE, CLEAR_LINE), {
           reportForegroundProgram: true,
         });
       try {
         fixture.pty.onForegroundProgram(early);
+        // The clear report waits for the release below. On a timer it could
+        // land before a poll saw the first report alone.
         await vi.waitFor(() => {
           expect(early).toHaveBeenCalledTimes(1);
         });
@@ -4436,9 +4453,11 @@ describe("Unix pseudoterminal", () => {
           off = fixture.pty.onForegroundProgram(late);
         expect(late.mock.calls).toEqual([[{ argv: ["mysql", SECRET] }]]);
         off();
+        (await fixture.pty.shell).stdin.write("\n");
         await vi.waitFor(() => {
           expect(early).toHaveBeenCalledTimes(2);
         });
+        expect(early).toHaveBeenLastCalledWith({ argv: [] });
         expect(late).toHaveBeenCalledTimes(1);
       } finally {
         await fixture.stop();
