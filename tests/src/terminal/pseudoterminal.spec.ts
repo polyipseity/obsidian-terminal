@@ -4505,17 +4505,19 @@ describe("Unix pseudoterminal", () => {
           reportForegroundProgram: true,
         });
       fixture.pty.onForegroundProgram(listener);
-      await vi.waitFor(() => {
-        expect(listener).toHaveBeenCalledTimes(1);
-      });
-      const shell = await fixture.pty.shell,
-        channel = shell.stdio[4];
-      expect(channel?.listenerCount("data")).toBe(1);
-      const before = new Error("before exit");
-      expect(() => channel?.emit("error", before)).not.toThrow();
-      expect(self.console.debug).toHaveBeenCalledWith(before);
-
-      await fixture.stop();
+      const channel = (await fixture.pty.shell).stdio[4];
+      // Stopped even when a wait fails: the stand-in never exits by itself.
+      try {
+        await vi.waitFor(() => {
+          expect(listener).toHaveBeenCalledTimes(1);
+        });
+        expect(channel?.listenerCount("data")).toBe(1);
+        const before = new Error("before exit");
+        expect(() => channel?.emit("error", before)).not.toThrow();
+        expect(self.console.debug).toHaveBeenCalledWith(before);
+      } finally {
+        await fixture.stop();
+      }
 
       expect(channel?.listenerCount("data")).toBe(0);
       const after = new Error("after exit");
