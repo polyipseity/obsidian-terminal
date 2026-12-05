@@ -1,8 +1,11 @@
 import { createDocumentFragment } from "@polyipseity/obsidian-plugin-library";
-import type { ChildProcess } from "node:child_process";
-import type { Writable } from "node:stream";
 import type { Setting } from "obsidian";
 import type { AsyncOrSync } from "ts-essentials";
+
+// Types only. Mobile builds flag static imports of Node.js built-ins, even
+// type-only imports. TypeScript erases these aliases.
+type ChildProcess = import("node:child_process").ChildProcess;
+type Writable = import("node:stream").Writable;
 
 /**
  * Sets a setting's description to content built in the document that shows it.
