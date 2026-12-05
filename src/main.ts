@@ -55,6 +55,7 @@ export class TerminalPlugin
         defaultNS: PluginLocales.DEFAULT_NAMESPACE,
         fallbackLng: PluginLocales.FALLBACK_LANGUAGES,
         returnNull: PluginLocales.RETURN_NULL,
+        returnEmptyString: PluginLocales.RETURN_EMPTY_STRING,
       }),
     );
     this.localSettings = new StorageSettingsManager(this, LocalSettings.fix);
