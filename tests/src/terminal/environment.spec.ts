@@ -1,15 +1,47 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   SANITIZED_ENV_KEYS,
   SANITIZED_ENV_PREFIXES,
   applyEnv,
   expandWindowsVars,
+  invalidateSystemPath,
   mergePathEntries,
   parseDarwinPathHelper,
   parseEtcEnvironment,
   parseGetconfOutput,
   parseWindowsRegistryPath,
 } from "../../../src/terminal/environment.js";
+
+const discovery = vi.hoisted(() => ({
+  readFile: vi.fn(),
+}));
+
+vi.mock("@polyipseity/obsidian-plugin-library", async (importOriginal) => {
+  const actual =
+    await importOriginal<
+      typeof import("@polyipseity/obsidian-plugin-library")
+    >();
+  return {
+    ...actual,
+    Platform: { ...actual.Platform, CURRENT: "linux" },
+    dynamicRequire: vi.fn((_bundle: unknown, name: string) => {
+      if (name === "node:fs/promises") return { readFile: discovery.readFile };
+      if (name === "node:process") return { env: {} };
+      return {};
+    }),
+  };
+});
+
+vi.mock("../../../src/utils.js", () => ({
+  spawnPromise: vi.fn().mockRejectedValue(new Error("getconf unavailable")),
+}));
+
+beforeEach(() => {
+  discovery.readFile
+    .mockReset()
+    .mockResolvedValue('PATH="/usr/local/bin:/usr/bin"');
+  invalidateSystemPath();
+});
 
 // ── macOS: path_helper output ────────────────────────────────────────────
 
@@ -362,5 +394,57 @@ describe("applyEnv fixed option", () => {
   it("supports external fixed mode", async () => {
     const result = await applyEnv({ base: {}, fixed: "external" });
     expect(result["COLORTERM"]).toBeUndefined();
+  });
+});
+
+describe("applyEnv system PATH order", () => {
+  it("restores canonical order when inherited PATH has the same entries", async () => {
+    const result = await applyEnv({
+      base: { PATH: "/usr/bin:/usr/local/bin" },
+    });
+    expect(result["PATH"]).toBe("/usr/local/bin:/usr/bin");
+  });
+
+  it("appends unique inherited entries after the canonical system entries", async () => {
+    const result = await applyEnv({
+      base: { PATH: "/custom/bin:/usr/bin:/usr/local/bin:/custom/bin" },
+    });
+    expect(result["PATH"]).toBe("/usr/local/bin:/usr/bin:/custom/bin");
+  });
+
+  it("keeps an already canonical PATH", async () => {
+    const result = await applyEnv({
+      base: { PATH: "/usr/local/bin:/usr/bin" },
+    });
+    expect(result["PATH"]).toBe("/usr/local/bin:/usr/bin");
+  });
+
+  it("adds system entries when inherited PATH is absent", async () => {
+    const result = await applyEnv({ base: {} });
+    expect(result["PATH"]).toBe("/usr/local/bin:/usr/bin");
+  });
+
+  it.each(["", "LANG=en_US.UTF-8"])(
+    "preserves inherited PATH when discovery returns no PATH (%j)",
+    async (content) => {
+      discovery.readFile.mockResolvedValue(content);
+      const inherited = ":/custom/bin:/custom/bin:";
+      const result = await applyEnv({ base: { PATH: inherited } });
+      expect(result["PATH"]).toBe(inherited);
+    },
+  );
+
+  it("leaves PATH absent when system discovery fails", async () => {
+    discovery.readFile.mockRejectedValue(new Error("no /etc/environment"));
+    const result = await applyEnv({ base: {} });
+    expect(result).not.toHaveProperty("PATH");
+  });
+
+  it("preserves the user's profile PATH override", async () => {
+    const result = await applyEnv({
+      base: { PATH: "/usr/bin:/usr/local/bin" },
+      profile: [["PATH", "/profile/bin"]],
+    });
+    expect(result["PATH"]).toBe("/profile/bin");
   });
 });

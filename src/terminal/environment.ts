@@ -341,7 +341,7 @@ async function sanitizeEnv(
   const entries = currentPath.split(sep).filter(Boolean);
   const systemEntries = await getSystemPath();
   const merged = mergePathEntries(systemEntries, entries, isWin);
-  if (merged.length > entries.length) {
+  if (systemEntries.length > 0) {
     env[pathKey] = merged.join(sep);
   }
   return env;
