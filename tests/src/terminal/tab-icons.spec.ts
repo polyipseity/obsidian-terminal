@@ -3662,7 +3662,7 @@ describe("tab-status.css", () => {
         RTL_DOT_SELECTORS,
         MOVING,
         "before",
-        { "animation-name": "tts-dots-rtl", "z-index": "1" },
+        { "animation-name": "tts-dots-rtl" },
       ],
       ["new-mark ring", [RTL_RING_SELECTOR], ringing("done"), "after", {}],
     ] satisfies readonly (readonly [
@@ -3719,11 +3719,19 @@ describe("tab-status.css", () => {
 
     const dotBoxes: readonly NonNullable<Pseudo>[] = ["before", "after"],
       directedDotScenes = TAB_CONTEXTS.flatMap((context) =>
-        [false, true].map((rtl) => ({
-          label: `${rtl ? "RTL" : "LTR"} ${JSON.stringify(context)}`,
-          on: view({ ...context, motion: "animated", rtl, status: "working" }),
-          rtl,
-        })),
+        [false, true].flatMap((rtl) =>
+          [false, true].map((active) => ({
+            label: `${rtl ? "RTL" : "LTR"} ${JSON.stringify({ ...context, active })}`,
+            on: view({
+              ...context,
+              active,
+              motion: "animated",
+              rtl,
+              status: "working",
+            }),
+            rtl,
+          })),
+        ),
       ),
       directedDotBoxes = directedDotScenes.flatMap(({ label, on, rtl }) =>
         dotBoxes.map((pseudo) => ({
@@ -3742,11 +3750,38 @@ describe("tab-status.css", () => {
       }
     });
 
-    it("raises both dot boxes only in right-to-left tabs in every tab context", () => {
-      for (const { label, on, pseudo, rtl } of directedDotBoxes) {
-        expect(declared(on, on.container, "z-index", pseudo), label).toBe(
-          rtl ? "1" : undefined,
-        );
+    it("sets z-index: 1 on the shared working dot rule", () => {
+      const rule = ruleWithSelectors(
+        dotBoxes.map(
+          (pseudo) =>
+            `${WORKING_HEADER} .workspace-tab-header-inner-icon::${pseudo}`,
+        ),
+      );
+      expect(declarations(rule.body).get("z-index")).toBe("1");
+    });
+
+    it.each(["left-to-right", "right-to-left"])(
+      "raises both dot boxes above the rest of the tab in every %s tab context",
+      (direction) => {
+        const rtl = direction === "right-to-left";
+        for (const { label, on, pseudo } of directedDotBoxes.filter(
+          (box) => box.rtl === rtl,
+        )) {
+          expect(declared(on, on.container, "z-index", pseudo), label).toBe(
+            "1",
+          );
+        }
+      },
+    );
+
+    it("keeps stacking-context properties off the working icon container", () => {
+      const stackingProperties =
+        /^(?:z-index|isolation|contain|opacity|filter|backdrop-filter|will-change|transform|perspective|mix-blend-mode|clip-path|mask|container-type)$/iu;
+      for (const { label, on } of directedDotScenes) {
+        expect(
+          declaredProperty(on, on.container, stackingProperties),
+          label,
+        ).toBeUndefined();
       }
     });
 

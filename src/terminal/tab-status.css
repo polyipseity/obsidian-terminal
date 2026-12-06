@@ -368,6 +368,19 @@
     opacity: 0.3;
   }
 
+  /*
+   * Both boxes are raised with `z-index: 1`, uncontained, so they paint after
+   * the drawing and everything else at `z-index: auto` that is not inside a
+   * stacking context of its own. In a right-to-left interface the mirrored
+   * drawing forms a stacking context that would otherwise paint over
+   * `::before`. The raise is also cheaper to draw: in a left-to-right
+   * interface, without it, Chromium gives the tab dividers and parts of the
+   * active tab their own compositing layers, because they paint after the
+   * animated dots and Chromium counts them as overlapping them. A lit dot now
+   * paints over Obsidian's close button and tab divider where they meet. In
+   * Obsidian 1.15.1 that was visible only in tabs narrower than about 26 px,
+   * where a dot box reaches into the tab on the left.
+   */
   .workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"][data-terminal-status="working"]
     .workspace-tab-header-inner-icon::before,
   .workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"][data-terminal-status="working"]
@@ -386,6 +399,7 @@
     opacity: 0;
     pointer-events: none;
     animation: tts-dots 7.68s infinite;
+    z-index: 1;
   }
 
   /*
@@ -395,14 +409,6 @@
    * None of the plugin's tab icons are exceptions. The boxes sit outside
    * the drawing, so their margins swap sides and the mirrored keyframes
    * reverse their travel.
-   *
-   * The mirrored drawing forms a stacking context that paints over `::before`,
-   * so both boxes are raised with `z-index: 1`, uncontained, and paint after the
-   * drawing. The raise also measured cheaper to draw than unraised boxes.
-   * If Obsidian's sticky close button ever slid over the icon, a lit dot would
-   * paint above it here and under it in a left-to-right interface. In Obsidian
-   * 1.15.1 the button stayed beside the icon in narrow root tabs, down to a
-   * 21 px tab, and the sidebars hide it.
    */
   .workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"][data-terminal-status="working"]:is(
       .mod-rtl *
@@ -415,7 +421,6 @@
     margin-right: calc(19.339 * var(--tts-u));
     margin-left: calc(1.339 * var(--tts-u));
     animation-name: tts-dots-rtl;
-    z-index: 1;
   }
 
   .workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"][data-terminal-status="working"]
@@ -623,7 +628,7 @@
  * container's `::after`, placed as the dots' boxes are (section 6), with
  * its horizontal margins swapped in a right-to-left interface. It comes
  * after the drawing in the tree, so it paints above the mirrored drawing
- * at `z-index: auto` and stays under the close button as it does in LTR.
+ * at `z-index: auto` and stays under the close button.
  * It goes to the compositor. Only for a state that asks for the user: the
  * dots' boxes, of working, never meet it.
  *
