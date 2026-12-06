@@ -257,9 +257,9 @@
 
 /*
  * `--tts-u` is one unit of the icon's 24-unit drawing, at whatever size the
- * icon is drawn; the two moving boxes are counted in it. `position: relative`
- * makes the container their frame, except on a tab where the browser can
- * place them from the drawing (section 6).
+ * icon is drawn. The moving boxes are sized and placed in those units.
+ * `position: relative` lets `top` lower the container beside a title. While
+ * a box moves, the drawing and the boxes carry the lowering (section 6).
  */
 .workspace-tab-header[data-type="terminal:terminal"][data-terminal-size]
   .workspace-tab-header-inner-icon {
@@ -279,9 +279,9 @@
  * default 13 px title: centred, the middle of the tile lies 0.5 px above the
  * middle of a capital letter and 1.6 px above the middle of a lower-case
  * one, so beside a title the tile looks too high. 6% of the title's size
- * (0.8 px) puts it between the two. `--tts-drop` is for a theme or a snippet
- * that sets other type. `--tts-down` is the lowering as it applies here, for
- * the one rule that has to give it to the drawing instead (section 6).
+ * (0.8 px) puts it between the two. A theme or snippet that sets other type
+ * can give `--tts-drop` a length. `--tts-down` is the lowering as it applies
+ * here. The drawing and the boxes carry it while a box moves (section 6).
  */
 .workspace-tab-header[data-type="terminal:terminal"][data-terminal-size]:is(
     .mod-root *
@@ -290,6 +290,19 @@
   --icon-size: var(--tts-size, calc(var(--icon-xs, 14px) + 2px));
   --tts-down: var(--tts-drop, calc(var(--tab-font-size, 13px) * 0.06));
   top: var(--tts-down);
+}
+
+/*
+ * `--tts-down` is typed as a length, so a theme's unitless `0` counts as
+ * `0px` where the lowering is added to other lengths. A value like `5%`
+ * that cannot be read as a length gives no lowering in any state.
+ * Where a browser has no `@property` (WebKit before 16.4, on older iPads),
+ * a theme should give `--tts-drop` a unit.
+ */
+@property --tts-down {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 0px;
 }
 
 /*
@@ -360,10 +373,13 @@
     .workspace-tab-header-inner-icon::after {
     content: "";
     position: absolute;
-    left: calc(19.339 * var(--tts-u));
-    top: calc(1.339 * var(--tts-u));
+    inset: auto;
     width: calc(3.322 * var(--tts-u));
     height: calc(3.322 * var(--tts-u));
+    margin: calc(1.339 * var(--tts-u) + var(--tts-down, 0px))
+      calc(1.339 * var(--tts-u))
+      calc(19.339 * var(--tts-u) - var(--tts-down, 0px))
+      calc(19.339 * var(--tts-u));
     border-radius: 50%;
     background: var(--tts-st);
     opacity: 0;
@@ -377,118 +393,50 @@
   }
 
   /*
-   * `left` and `top` above count from the container's padding edge, and the
-   * drawing starts there only where the container has no padding on those
-   * sides. Obsidian pads it on every side in stacked tabs and on the left
-   * in a right-to-left interface, and a theme may pad it anywhere. So the
-   * boxes are placed from the drawing itself where the browser can (anchor
-   * positioning, Chromium 125); an older one keeps the lines above.
+   * The dots and the ring of a new mark (section 7) use their static
+   * position in the icon container. Their margins make each box 24 units
+   * on each axis, as large as the drawing. A box at its static position is
+   * aligned in the container as the drawing is, so it lands on the drawing
+   * from any corner and in any writing mode. In Obsidian the container is
+   * a flex box with only the drawing in it. Obsidian gives the drawing no
+   * margins or alignment of its own, and the boxes add the same lowering
+   * that the plugin gives the drawing below. In a block or grid container
+   * the boxes would no longer follow the drawing. The tests read only these
+   * rules, so check the placement again when Obsidian changes that
+   * container.
    *
-   * What follows is for every box of the container that moves: the dots'
-   * two of a working program, and the ring of a new mark (section 7), which
-   * is there only while `data-terminal-pop` is. A pop is only for a state
-   * that asks for the user, never for working, so the two never meet.
+   * Anchor positioning laid the boxes out again on every main frame.
+   * Without it, with twenty working tabs and a terminal printing output,
+   * the renderer spent 97% less time on layout and ran 58% fewer
+   * instructions (Obsidian 1.15.1 at 120 Hz, on a Mac). Making the
+   * container static gives the boxes the tab header as their
+   * frame, outside the tab's rounded clip. A box that moves under that
+   * clip costs the GPU process about three times as much (measured in
+   * Obsidian 1.15.1: 2.9 times with one working tab, 3.1 with twenty).
+   *
+   * While a box moves, the container is not positioned and `top` does
+   * nothing. In the root split the drawing takes the lowering as a margin
+   * above that it takes back below. The boxes add the lowering to their
+   * own top margins and take it back from their bottom margins. Physical
+   * margins keep the lowering downward in stacked tabs too. The
+   * container's own margins are left alone.
    */
-  @supports (left: anchor(left)) {
-    .workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"]:is(
-        [data-terminal-status="working"],
-        [data-terminal-pop]
-      )
-      .workspace-tab-header-inner-icon
-      > .svg-icon {
-      anchor-name: --tts-icon;
-    }
+  .workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"]:is(
+      [data-terminal-status="working"],
+      [data-terminal-pop]
+    )
+    .workspace-tab-header-inner-icon {
+    position: static;
+  }
 
-    /*
-     * Every icon gives its drawing the same name, so the name must not be
-     * seen outside its own icon: a box whose frame holds several icons
-     * would otherwise go to the last of them.
-     */
-    .workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"]:is(
-        [data-terminal-status="working"],
-        [data-terminal-pop]
-      )
-      .workspace-tab-header-inner-icon {
-      anchor-scope: --tts-icon;
-    }
-
-    .workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"]:is(
-        [data-terminal-status="working"],
-        [data-terminal-pop]
-      )
-      .workspace-tab-header-inner-icon::before,
-    .workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"]:is(
-        [data-terminal-status="working"],
-        [data-terminal-pop]
-      )
-      .workspace-tab-header-inner-icon::after {
-      position-anchor: --tts-icon;
-    }
-
-    .workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"][data-terminal-status="working"]
-      .workspace-tab-header-inner-icon::before,
-    .workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"][data-terminal-status="working"]
-      .workspace-tab-header-inner-icon::after {
-      left: calc(anchor(left) + 19.339 * var(--tts-u));
-      top: calc(anchor(top) + 1.339 * var(--tts-u));
-    }
-
-    /*
-     * A tab's inner box clips what is in it to rounded corners, and a box
-     * that moves under such a clip costs the GPU process three times as
-     * much (measured: 160 ms a second against 55). Placed from the drawing,
-     * the boxes do not need the container as their frame. So on a tab it
-     * stops being one, their frame becomes the tab header or whatever is
-     * positioned above it, and they are out of that clip. They stay where
-     * they were: on the icon, inside the inner box. Only where the name of
-     * the drawing can be kept to its own icon (`anchor-scope`, Chromium
-     * 131), because that frame may hold other terminal tabs.
-     *
-     * A box outside a clip its drawing is in would by default be hidden
-     * whenever the drawing is clipped away, and the browser finds that out
-     * on the main thread, on every frame the boxes move (measured: 120
-     * style passes and 150 ms a second). `position-visibility: always`
-     * switches that off. The inner box never clips the icon, so nothing is
-     * lost.
-     *
-     * The lowering of section 5 is an offset of a positioned container,
-     * and does nothing on one that is not positioned: the icon would step
-     * up by it for as long as a program works. So the drawing carries it
-     * meanwhile, as a margin above that the one below takes back: it sits
-     * as low as before in a container as tall as before, is not positioned
-     * itself (the boxes stay painted over it), and the boxes follow it.
-     */
-    @supports (anchor-scope: --tts-icon) {
-      .workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"]:is(
-          [data-terminal-status="working"],
-          [data-terminal-pop]
-        )
-        .workspace-tab-header-inner-icon {
-        position: static;
-      }
-
-      .workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"]:is(
-          [data-terminal-status="working"],
-          [data-terminal-pop]
-        )
-        .workspace-tab-header-inner-icon::before,
-      .workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"]:is(
-          [data-terminal-status="working"],
-          [data-terminal-pop]
-        )
-        .workspace-tab-header-inner-icon::after {
-        position-visibility: always;
-      }
-
-      .workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"]:is(
-          [data-terminal-status="working"],
-          [data-terminal-pop]
-        )
-        .workspace-tab-header-inner-icon
-        > .svg-icon {
-        margin-block: var(--tts-down, 0px) calc(-1 * var(--tts-down, 0px));
-      }
-    }
+  .workspace-tab-header[data-type="terminal:terminal"][data-terminal-size][data-terminal-motion="animated"]:is(
+      [data-terminal-status="working"],
+      [data-terminal-pop]
+    ):is(.mod-root *)
+    .workspace-tab-header-inner-icon
+    > .svg-icon {
+    margin-top: var(--tts-down, 0px);
+    margin-bottom: calc(-1 * var(--tts-down, 0px));
   }
 }
 
@@ -597,39 +545,6 @@
     animation: tts-pop 0.42s ease-out;
   }
 
-  .workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"]:is(
-      [data-terminal-status="done"],
-      [data-terminal-status="blocked"],
-      [data-terminal-status="error"]
-    )[data-terminal-pop]
-    .workspace-tab-header-inner-icon::after {
-    content: "";
-    position: absolute;
-    left: calc(16.8 * var(--tts-u));
-    top: calc(-1.2 * var(--tts-u));
-    width: calc(8.4 * var(--tts-u));
-    height: calc(8.4 * var(--tts-u));
-    box-sizing: border-box;
-    border: calc(2 * var(--tts-u)) solid var(--tts-st);
-    border-radius: 50%;
-    opacity: 0;
-    pointer-events: none;
-    animation: tts-ping 0.9s ease-out 0.15s;
-  }
-
-  /* From the drawing where the browser can, as the dots' boxes. */
-  @supports (left: anchor(left)) {
-    .workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"]:is(
-        [data-terminal-status="done"],
-        [data-terminal-status="blocked"],
-        [data-terminal-status="error"]
-      )[data-terminal-pop]
-      .workspace-tab-header-inner-icon::after {
-      left: calc(anchor(left) + 16.8 * var(--tts-u));
-      top: calc(anchor(top) + -1.2 * var(--tts-u));
-    }
-  }
-
   /*
    * Where the ring may be cut off (measured in Obsidian 1.14.4). At its
    * largest, 2.2 times the mark, it reaches 8.1 px from the mark's centre
@@ -642,19 +557,32 @@
    * up to 4 px of its top there; 2.2 times fits both.
    *
    * The tab's row (`.workspace-tab-header-inner`) also clips, about 7 px
-   * above the mark's centre in the root split. Where the container is no
-   * frame (section 6), the ring's frame is the tab header, outside that
-   * row, so the row does not clip it. Elsewhere the container is the
-   * ring's frame, inside the row, so the row shows what overflows it while
-   * the ring plays. Only there: in a narrow tab the close button sticks to
-   * the row's end (`position: sticky`) only while the row clips, and it
-   * would jump for that second.
+   * above the mark's centre in the root split. In Obsidian's own layout the
+   * ring's frame is the tab header (section 6), outside that row, so the
+   * row does not cut it. The row keeps its clip, and with it the close
+   * button of a narrow tab, which sticks to the row's end only while the
+   * row clips.
    */
-  @supports not (anchor-scope: --tts-icon) {
-    .workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"][data-terminal-pop]
-      .workspace-tab-header-inner {
-      overflow: visible;
-    }
+  .workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"]:is(
+      [data-terminal-status="done"],
+      [data-terminal-status="blocked"],
+      [data-terminal-status="error"]
+    )[data-terminal-pop]
+    .workspace-tab-header-inner-icon::after {
+    content: "";
+    position: absolute;
+    inset: auto;
+    width: calc(8.4 * var(--tts-u));
+    height: calc(8.4 * var(--tts-u));
+    margin: calc(-1.2 * var(--tts-u) + var(--tts-down, 0px))
+      calc(-1.2 * var(--tts-u)) calc(16.8 * var(--tts-u) - var(--tts-down, 0px))
+      calc(16.8 * var(--tts-u));
+    box-sizing: border-box;
+    border: calc(2 * var(--tts-u)) solid var(--tts-st);
+    border-radius: 50%;
+    opacity: 0;
+    pointer-events: none;
+    animation: tts-ping 0.9s ease-out 0.15s;
   }
 
   .workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"][data-terminal-title-change]
