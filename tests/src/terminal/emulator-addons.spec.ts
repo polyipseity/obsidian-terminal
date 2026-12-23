@@ -2603,6 +2603,73 @@ describe("IME composition ordering on Linux and macOS", () => {
     expect(keydown.defaultPrevented).toBe(false);
   });
 
+  it.each([
+    {
+      name: "Cmd+Left",
+      init: { key: "ArrowLeft", metaKey: true },
+      out: "\x01",
+    },
+    {
+      name: "Cmd+Right",
+      init: { key: "ArrowRight", metaKey: true },
+      out: "\x05",
+    },
+    {
+      name: "Option+Left",
+      init: { key: "ArrowLeft", altKey: true },
+      out: "\x1bb",
+    },
+    {
+      name: "Option+Right",
+      init: { key: "ArrowRight", altKey: true },
+      out: "\x1bf",
+    },
+  ])("sends only 안 composed after $name on macOS", ({ init, out }) => {
+    openTerminal("darwin");
+    startComposition("커밋 해줘");
+    composition("compositionend", "커밋 해줘");
+    vi.runAllTimers();
+    sent.mockClear();
+
+    const keydown = key("keydown", init);
+    expect(sent.mock.calls.flat()).toEqual([out]);
+    // happy-dom has no default action for the key: move the caret as the
+    // browser does, here to the start, unless the keydown was cancelled.
+    const { value } = textarea,
+      caret = keydown.defaultPrevented ? value.length : 0;
+    composition("compositionstart");
+    composition("compositionupdate", "안");
+    edit(`${value.slice(0, caret)}안${value.slice(caret)}`, {
+      data: "안",
+      inputType: "insertCompositionText",
+      isComposing: true,
+    });
+    composition("compositionend", "안");
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual([out, "안"]);
+  });
+
+  it("cancels a mapped caret key that sends nothing", () => {
+    openTerminal("darwin");
+    const keydown = key("keydown", { key: "Home" });
+    expect(sent).not.toHaveBeenCalled();
+    expect(keydown.defaultPrevented).toBe(true);
+  });
+
+  it("leaves a caret key to the IME while it composes", () => {
+    openTerminal("darwin");
+    startComposition("안");
+    const keydown = key("keydown", {
+      isComposing: true,
+      key: "ArrowLeft",
+      keyCode: 229,
+      metaKey: true,
+    });
+    expect(sent).not.toHaveBeenCalled();
+    expect(keydown.defaultPrevented).toBe(false);
+  });
+
   it("discards queued Shift+Enter when disposed before the Linux commit is sent", () => {
     const addon = openTerminal("linux");
     startComposition("동");
