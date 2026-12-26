@@ -242,6 +242,13 @@ const SHIFT_ENTER_MAPPING: Settings.Keymapping = {
   shift: true,
 };
 
+function privateObject(value: object, key: string): object {
+  const member: unknown = Reflect.get(value, key);
+  if (member === null || typeof member !== "object")
+    throw new Error(`Missing xterm member ${key}`);
+  return member;
+}
+
 describe("RendererAddon resize paints", () => {
   // Browser frame ids are numeric. Fake timers give happy-dom the same contract.
   beforeEach(() => {
@@ -448,13 +455,6 @@ describe("RendererAddon resize paints", () => {
       }
     },
   );
-
-  function privateObject(value: object, key: string): object {
-    const member: unknown = Reflect.get(value, key);
-    if (member === null || typeof member !== "object")
-      throw new Error(`Missing xterm member ${key}`);
-    return member;
-  }
 
   function renderService(terminal: Terminal): object {
     return privateObject(privateObject(terminal, "_core"), "_renderService");
@@ -2863,12 +2863,13 @@ describe("IME composition ordering under Win32 input mode", () => {
   });
 });
 
-describe("IME composition ordering on Linux and macOS", () => {
+describe("IME text and its order with keys", () => {
   const enter = { code: "Enter", key: "Enter", keyCode: 13 },
     shiftEnter = { ...enter, shiftKey: true },
     optionA = { altKey: true, code: "KeyA", key: "å", keyCode: 65 },
     sent = vi.fn<(data: string) => void>();
   let host: HTMLElement;
+  let system: string;
   let terminal: Terminal;
   let textarea: HTMLTextAreaElement;
 
@@ -2890,15 +2891,17 @@ describe("IME composition ordering on Linux and macOS", () => {
     platform: string,
     {
       activateBeforeOpen = false,
+      keymappings = Settings.DEFAULT.keymappings,
       optionPassthrough = false,
     }: {
       readonly activateBeforeOpen?: boolean;
+      readonly keymappings?: readonly Settings.Keymapping[];
       readonly optionPassthrough?: boolean;
     } = {},
   ): CustomKeyEventHandlerAddon {
     const addon = new CustomKeyEventHandlerAddon(
       platform,
-      () => Settings.DEFAULT.keymappings,
+      () => keymappings,
       () => optionPassthrough,
       () => false,
     );
@@ -2907,6 +2910,7 @@ describe("IME composition ordering on Linux and macOS", () => {
     if (activateBeforeOpen) terminal.open(host);
     if (!terminal.textarea) throw new Error("Missing xterm helper textarea");
     textarea = terminal.textarea;
+    system = platform;
     return addon;
   }
 
@@ -2925,6 +2929,12 @@ describe("IME composition ordering on Linux and macOS", () => {
 
   function composition(type: string, data = ""): void {
     textarea.dispatchEvent(new CompositionEvent(type, { bubbles: true, data }));
+  }
+
+  function rightClick(): void {
+    terminal.element?.dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, button: 2 }),
+    );
   }
 
   // Synthetic events don't edit happy-dom's textarea. Apply each IME edit
@@ -3094,13 +3104,12 @@ describe("IME composition ordering on Linux and macOS", () => {
 
     const keydown = key("keydown", init);
     expect(sent.mock.calls.flat()).toEqual([out]);
-    // happy-dom has no default action for the key: move the caret as the
-    // browser does, here to the start, unless the keydown was cancelled.
-    const { value } = textarea,
-      caret = keydown.defaultPrevented ? value.length : 0;
+    // So the browser leaves the textarea's caret at the end.
+    expect(keydown.defaultPrevented).toBe(true);
+    const { value } = textarea;
     composition("compositionstart");
     composition("compositionupdate", "안");
-    edit(`${value.slice(0, caret)}안${value.slice(caret)}`, {
+    edit(`${value}안`, {
       data: "안",
       inputType: "insertCompositionText",
       isComposing: true,
@@ -3184,9 +3193,7 @@ describe("IME composition ordering on Linux and macOS", () => {
       terminal.select(0, 0, "copied".length);
       // xterm puts the selected text into the textarea and selects it there,
       // so that the browser's own menu could copy it.
-      terminal.element?.dispatchEvent(
-        new MouseEvent("contextmenu", { bubbles: true, button: 2 }),
-      );
+      rightClick();
       expect(
         textarea.value.slice(textarea.selectionStart, textarea.selectionEnd),
       ).toBe("copied");
@@ -3212,20 +3219,6 @@ describe("IME composition ordering on Linux and macOS", () => {
     },
   );
 
-  it("leaves the caret where it is in screen reader mode", () => {
-    openTerminal("darwin");
-    terminal.options.screenReaderMode = true;
-    // xterm lets the textarea mirror the input line: the shell's cursor is
-    // where Left was pressed, and scrolling does not move it.
-    textarea.value = "git push";
-    textarea.setSelectionRange(3, 3);
-    const keydown = key("keydown", { key: "PageUp", keyCode: 33 });
-
-    // xterm does not cancel PageUp in this mode, so the mapping has run.
-    expect(keydown.defaultPrevented).toBe(true);
-    expect([textarea.selectionStart, textarea.selectionEnd]).toEqual([3, 3]);
-  });
-
   it("cancels a mapped caret key that sends nothing", () => {
     openTerminal("darwin");
     const keydown = key("keydown", { key: "Home" });
@@ -3245,6 +3238,496 @@ describe("IME composition ordering on Linux and macOS", () => {
     expect(sent).not.toHaveBeenCalled();
     expect(keydown.defaultPrevented).toBe(false);
   });
+
+  // happy-dom's own setRangeText puts the caret elsewhere than a browser does.
+  function replaceText(text: string, start: number, end: number): void {
+    const { value } = textarea,
+      caret = start + text.length;
+    textarea.value = value.slice(0, start) + text + value.slice(end);
+    textarea.setSelectionRange(caret, caret);
+  }
+
+  /**
+   * The keydown of a letter that goes to the input method. On macOS it carries
+   * the letter. On native Wayland the page gets no keydown.
+   */
+  function imeKey(letter: string, isComposing = false): void {
+    if (system === "linux") return;
+    key("keydown", {
+      isComposing,
+      key: system === "darwin" ? letter : "Process",
+      keyCode: 229,
+    });
+  }
+
+  // As a browser does: at the caret, in place of the selection. xterm's timers
+  // run between two keys of a person who types.
+  function composeText(...updates: readonly string[]): void {
+    composition("compositionstart");
+    const { selectionStart } = textarea;
+    let { selectionEnd } = textarea;
+    for (const [index, data] of updates.entries()) {
+      if (index) imeKey(data.slice(-1), true);
+      composition("compositionupdate", data);
+      replaceText(data, selectionStart, selectionEnd);
+      selectionEnd = selectionStart + data.length;
+      vi.advanceTimersByTime(0);
+    }
+  }
+
+  function compose(first: string, ...more: readonly string[]): void {
+    imeKey(first.slice(-1));
+    composeText(first, ...more);
+  }
+
+  function commit(...updates: readonly [string, ...string[]]): void {
+    compose(...updates);
+    composition("compositionend", updates.at(-1));
+    vi.runAllTimers();
+  }
+
+  /** Text without a composition, such as full-width punctuation on Windows. */
+  function insert(text: string): void {
+    imeKey(text);
+    const { selectionEnd, selectionStart } = textarea;
+    replaceText(text, selectionStart, selectionEnd);
+    vi.runAllTimers();
+  }
+
+  // xterm does this on a right-click.
+  function selectInTextarea(text: string): void {
+    textarea.value = text;
+    textarea.select();
+  }
+
+  it.each([
+    {
+      name: "a right-click copy on macOS",
+      platform: "darwin",
+      move: (): void => {
+        selectInTextarea("copied");
+      },
+    },
+    {
+      name: "a right-click copy of the same text on macOS",
+      platform: "darwin",
+      move: (): void => {
+        selectInTextarea("안");
+      },
+    },
+    {
+      name: "a right-click copy on Windows",
+      platform: "win32",
+      move: (): void => {
+        selectInTextarea("copied");
+      },
+    },
+    {
+      name: "a right-click copy on Linux",
+      platform: "linux",
+      move: (): void => {
+        selectInTextarea("copied");
+      },
+    },
+    {
+      name: "Cmd+Up on macOS",
+      platform: "darwin",
+      move: (): void => {
+        textarea.setSelectionRange(0, 0);
+      },
+    },
+    {
+      name: "Cmd+A on macOS",
+      platform: "darwin",
+      move: (): void => {
+        textarea.select();
+      },
+    },
+    {
+      name: "Cmd+Z on macOS",
+      platform: "darwin",
+      move: (): void => {
+        textarea.setSelectionRange(1, 2);
+      },
+    },
+  ])("sends 안녕 composed after $name", ({ move, platform }) => {
+    openTerminal(platform);
+    commit("ㅋ", "커", "커밋");
+    move();
+    sent.mockClear();
+    commit("ㅇ", "아", "안");
+    commit("ㄴ", "녀", "녕");
+
+    expect(sent.mock.calls.flat()).toEqual(["안", "녕"]);
+  });
+
+  it("sends 한글 when one key ends a syllable and opens the next", () => {
+    openTerminal("darwin");
+    commit("ㅋ", "커", "커밋");
+    textarea.setSelectionRange(0, 0);
+    sent.mockClear();
+    compose("ㅎ", "하", "한");
+    imeKey("ㄱ", true);
+    composition("compositionend", "한");
+    composeText("ㄱ", "그", "글");
+    composition("compositionend", "글");
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual(["한", "글"]);
+  });
+
+  it.each(["copied", "。"])(
+    "sends 。 typed without a composition after a right-click copy of %s",
+    (copied) => {
+      openTerminal("win32");
+      commit("ㅋ", "커", "커밋");
+      selectInTextarea(copied);
+      sent.mockClear();
+      insert("。");
+
+      expect(sent.mock.calls.flat()).toEqual(["。"]);
+    },
+  );
+
+  it("sends 안 composed after a user's mapping on a key that selects all", () => {
+    openTerminal("linux", {
+      keymappings: [
+        {
+          action: "sendHexCode",
+          actionArg: "01",
+          alt: false,
+          ctrl: true,
+          key: "a",
+          meta: false,
+          platform: null,
+          shift: false,
+        },
+      ],
+    });
+    commit("커밋");
+    sent.mockClear();
+    const keydown = key("keydown", { ctrlKey: true, key: "a", keyCode: 65 });
+    expect(keydown.defaultPrevented).toBe(false);
+    textarea.select();
+    commit("안");
+
+    expect(sent.mock.calls.flat()).toEqual(["\x01", "안"]);
+  });
+
+  it("sends 안 composed over copied text when the addon loads before open", () => {
+    openTerminal("darwin", { activateBeforeOpen: true });
+    selectInTextarea("copied");
+    commit("안");
+
+    expect(sent.mock.calls.flat()).toEqual(["안"]);
+  });
+
+  it("sends nothing for an input method key that leaves the copied text", () => {
+    openTerminal("darwin");
+    selectInTextarea("copied");
+    imeKey("ㅇ");
+    vi.runAllTimers();
+
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  it("sends all of a composition whose caret is inside it", () => {
+    openTerminal("darwin");
+    compose("に", "にほん");
+    // A Japanese input method puts the caret at the clause it converts.
+    textarea.setSelectionRange(1, 1);
+    imeKey(" ", true);
+    replaceText("日本", 0, 3);
+    composition("compositionend", "日本");
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual(["日本"]);
+  });
+
+  it("sends all of an open composition whose caret is at its start on blur", () => {
+    openTerminal("darwin");
+    selectInTextarea("copied");
+    compose("に", "にほん");
+    textarea.setSelectionRange(0, 0);
+    textarea.dispatchEvent(new FocusEvent("blur"));
+
+    expect(sent.mock.calls.flat()).toEqual(["にほん"]);
+  });
+
+  it("sends all of a finished composition whose caret is inside it on blur", () => {
+    openTerminal("win32");
+    compose("にほんご", "日本語");
+    textarea.setSelectionRange(2, 2);
+    // A click into another pane ends the composition where its caret is.
+    composition("compositionend", "日本語");
+    textarea.dispatchEvent(new FocusEvent("blur"));
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual(["日本語"]);
+  });
+
+  // xterm fills the textarea with the selection before its timer runs.
+  describe.each([
+    { finish: (): void => undefined, name: "an open" },
+    {
+      finish: (): void => {
+        composition("compositionend", "글");
+      },
+      name: "a finished",
+    },
+  ])("on a right-click after $name syllable", ({ finish }) => {
+    it.each([
+      { length: (): number => 0, name: "nothing", selected: "" },
+      { length: (): number => 4, name: "a word", selected: "line" },
+      {
+        length: (): number => terminal.cols - 2,
+        name: "two lines",
+        selected: "line\nthird",
+      },
+    ])(
+      "sends it once and keeps the selection of $name",
+      ({ length, selected }) => {
+        openTerminal("darwin");
+        terminal.write("first\r\nsecond line\r\nthird line");
+        vi.runAllTimers();
+        compose("ㄱ", "그", "글");
+        if (selected) terminal.select(7, 1, length());
+        finish();
+        rightClick();
+        expect(textarea.value).toBe(selected);
+        vi.runAllTimers();
+
+        expect(sent.mock.calls.flat()).toEqual(["글"]);
+        expect(terminal.getSelection()).toBe(selected);
+      },
+    );
+  });
+
+  it("lets xterm move the textarea to the cursor for the input method", () => {
+    openTerminal("darwin");
+    textarea.style.width = "77px";
+    compose("ㅇ");
+
+    expect(textarea.style.width).not.toBe("77px");
+  });
+
+  it("gives xterm its textarea back when disposed", () => {
+    const addon = openTerminal("darwin"),
+      helper = privateObject(
+        privateObject(terminal, "_core"),
+        "_compositionHelper",
+      );
+    expect(Reflect.get(helper, "_textarea")).not.toBe(textarea);
+    addon.dispose();
+
+    expect(Reflect.get(helper, "_textarea")).toBe(textarea);
+    expect(Object.keys(helper)).not.toContain("keydown");
+    commit("ㅇ", "안");
+    expect(sent.mock.calls.flat()).toEqual(["안"]);
+
+    sent.mockClear();
+    compose("ㅎ");
+    rightClick();
+    textarea.dispatchEvent(new FocusEvent("blur"));
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  it("does not scroll down when Cmd is pressed without an open syllable", () => {
+    openTerminal("darwin");
+    terminal.write("\n".repeat(2 * terminal.rows));
+    vi.runAllTimers();
+    // happy-dom has no layout to scroll in: scroll up behind xterm's back.
+    const core = privateObject(terminal, "_core"),
+      scrollToBottom = vi.fn();
+    Reflect.set(privateObject(core, "buffer"), "ydisp", 0);
+    Reflect.set(core, "scrollToBottom", scrollToBottom);
+    key("keydown", { key: "Meta", keyCode: 91, metaKey: true });
+    expect(scrollToBottom).not.toHaveBeenCalled();
+
+    // The same check sees the scrolling that a letter causes.
+    imeKey("ㅇ");
+    expect(scrollToBottom).toHaveBeenCalledOnce();
+  });
+
+  // The key events are those of the Korean input method of macOS.
+  it("sends 글 once when Cmd+Left follows while it is open", () => {
+    openTerminal("darwin");
+    compose("ㄱ", "그", "글");
+    const left = { code: "ArrowLeft", key: "ArrowLeft", metaKey: true };
+    key("keydown", {
+      isComposing: true,
+      key: "Meta",
+      keyCode: 91,
+      metaKey: true,
+    });
+    key("keydown", { ...left, isComposing: true, keyCode: 229 });
+    composition("compositionend", "글");
+    key("keyup", { ...left, keyCode: 37 });
+    key("keydown", { ...left, keyCode: 37 });
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual(["글", "\x01"]);
+  });
+
+  it("sends 글 when Cmd+Tab leaves the terminal while it is open", () => {
+    openTerminal("darwin");
+    compose("ㄱ", "그", "글");
+    key("keydown", {
+      isComposing: true,
+      key: "Meta",
+      keyCode: 91,
+      metaKey: true,
+    });
+    // xterm empties the textarea, which drops the composition without an event.
+    textarea.dispatchEvent(new FocusEvent("blur"));
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual(["글"]);
+  });
+
+  it("sends an open syllable when another app takes the focus, then the next", () => {
+    openTerminal("darwin");
+    commit("커밋");
+    sent.mockClear();
+    textarea.setSelectionRange(0, 0);
+    compose("ㅎ", "하", "한");
+    // No compositionend follows. xterm empties the textarea.
+    textarea.dispatchEvent(new FocusEvent("blur"));
+    expect(textarea.value).toBe("");
+    commit("ㅇ", "안");
+
+    expect(sent.mock.calls.flat()).toEqual(["한", "안"]);
+  });
+
+  it("sends a finished syllable once when the focus leaves at the same time", () => {
+    openTerminal("darwin");
+    compose("ㅎ", "하", "한");
+    composition("compositionend", "한");
+    textarea.dispatchEvent(new FocusEvent("blur"));
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual(["한"]);
+  });
+
+  it("sends 안 composed after a paste dropped an open syllable", () => {
+    openTerminal("darwin");
+    commit("커밋");
+    textarea.setSelectionRange(0, 0);
+    compose("ㅎ");
+    // Text pasted by the plugin itself, not by a key: xterm empties the textarea
+    // and still takes the syllable for open.
+    terminal.paste("pasted");
+    sent.mockClear();
+    commit("ㅇ", "안");
+
+    expect(sent.mock.calls.flat()).toEqual(["안"]);
+  });
+
+  it("sends only 글 when Cmd alone is pressed before its last letter", () => {
+    openTerminal("darwin");
+    compose("ㄱ", "그");
+    key("keydown", {
+      isComposing: true,
+      key: "Meta",
+      keyCode: 91,
+      metaKey: true,
+    });
+    key("keyup", { isComposing: true, key: "Meta", keyCode: 91 });
+    imeKey("ㄹ", true);
+    replaceText("글", 0, 1);
+    vi.advanceTimersByTime(0);
+    composition("compositionend", "글");
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual(["글"]);
+  });
+
+  describe("in screen reader mode", () => {
+    // xterm lets the textarea mirror the input line and its cursor.
+    beforeEach(() => {
+      openTerminal("darwin");
+      terminal.options.screenReaderMode = true;
+      textarea.value = "git push";
+      textarea.setSelectionRange(4, 4);
+    });
+
+    it("sends 안녕 composed inside the line and mirrors it there", () => {
+      commit("ㅇ", "아", "안");
+      commit("ㄴ", "녀", "녕");
+
+      expect(sent.mock.calls.flat()).toEqual(["안", "녕"]);
+      expect(textarea.value).toBe("git 안녕push");
+      expect(textarea.selectionStart).toBe(6);
+    });
+
+    it("sends 。 typed inside the line without a composition", () => {
+      insert("。");
+
+      expect(sent.mock.calls.flat()).toEqual(["。"]);
+      expect(textarea.value).toBe("git 。push");
+    });
+
+    it.each([
+      { name: "Cmd+Left", init: { key: "ArrowLeft", metaKey: true } },
+      { name: "Cmd+Right", init: { key: "ArrowRight", metaKey: true } },
+      { name: "Option+Left", init: { altKey: true, key: "ArrowLeft" } },
+      { name: "Option+Right", init: { altKey: true, key: "ArrowRight" } },
+    ])("lets the browser move the caret with $name", ({ init }) => {
+      const keydown = key("keydown", init);
+
+      expect(sent).toHaveBeenCalledOnce();
+      expect(keydown.defaultPrevented).toBe(false);
+    });
+
+    it("lets the browser move the caret with Cmd+Left right after a syllable", () => {
+      compose("ㄱ", "그", "글");
+      composition("compositionend", "글");
+      const keydown = key("keydown", { key: "ArrowLeft", metaKey: true });
+      expect(keydown.defaultPrevented).toBe(false);
+      textarea.setSelectionRange(0, 0);
+      vi.runAllTimers();
+
+      expect(sent.mock.calls.flat()).toEqual(["글", "\x01"]);
+    });
+
+    it.each(["End", "Home", "PageDown", "PageUp"])(
+      "keeps the caret on %s, which only scrolls",
+      (name) => {
+        const keydown = key("keydown", { key: name });
+
+        expect(sent).not.toHaveBeenCalled();
+        expect(keydown.defaultPrevented).toBe(true);
+      },
+    );
+  });
+
+  // No built-in mapping uses these two keys.
+  it.each(["ArrowDown", "ArrowUp"])(
+    "leaves Cmd+%s, mapped to a text, to the browser only in screen reader mode",
+    (name) => {
+      openTerminal("darwin", {
+        keymappings: [
+          {
+            action: "sendText",
+            actionArg: "sent",
+            alt: false,
+            ctrl: false,
+            key: name,
+            meta: true,
+            platform: null,
+            shift: false,
+          },
+        ],
+      });
+      const cancelled = [false, true].map((screenReaderMode) => {
+        terminal.options.screenReaderMode = screenReaderMode;
+        return key("keydown", { key: name, metaKey: true }).defaultPrevented;
+      });
+
+      expect(sent.mock.calls.flat()).toEqual(["sent", "sent"]);
+      expect(cancelled).toEqual([true, false]);
+    },
+  );
 
   it("discards queued Shift+Enter when disposed before the Linux commit is sent", () => {
     const addon = openTerminal("linux");
