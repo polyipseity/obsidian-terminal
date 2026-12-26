@@ -816,8 +816,14 @@ export class TerminalView extends ItemView {
   }
 
   protected set emulator(val: TerminalView.EMULATOR | null) {
-    const { context: plugin } = this;
-    this.#emulator0?.close(false).catch((error: unknown) => {
+    const { context: plugin } = this,
+      previous = this.#emulator0,
+      // Both guards account for test stubs that can lack addons or clearDecorations.
+      search =
+        previous && "addons" in previous ? previous.addons.search : void 0;
+    if (typeof search?.clearDecorations === "function") stopFindSearch(search);
+    if (this.find) this.find[1].results = "";
+    previous?.close(false).catch((error: unknown) => {
       printError(
         anyToError(error),
         () => plugin.language.value.t("errors.error-killing-pseudoterminal"),
@@ -846,11 +852,22 @@ export class TerminalView extends ItemView {
       readonly [ReturnType<typeof FindComponent>, FindComponent$.Props] | null,
   ) {
     if (this.find) {
+      if (val === null) stopFindSearch(this.emulator?.addons.search);
       unmount(this.find[0], { outro: true }).catch((error: unknown) => {
         activeSelf(this.contentEl).console.warn(error);
       });
     }
     this.#find0 = val;
+  }
+
+  #closeFind(): void {
+    const find = this.find;
+    if (!find) return;
+    stopFindSearch(this.emulator?.addons.search);
+    unmount(find[0]).catch((error: unknown) => {
+      activeSelf(this.contentEl).console.warn(error);
+    });
+    this.#find0 = null;
   }
 
   protected set rawTitle(value: string) {
@@ -1697,6 +1714,7 @@ export class TerminalView extends ItemView {
     // Disposing the emulator can reset its title after the view unloads.
     this.#titleRedrawClosed = true;
     this.#cancelTitleWork();
+    this.#closeFind();
     super.onunload();
   }
 
@@ -1816,6 +1834,7 @@ export class TerminalView extends ItemView {
 
     this.register(statusBarHider.hide(() => this.hidesStatusBar));
     this.register(() => {
+      this.#closeFind();
       this.emulator = null;
     });
   }
@@ -1998,6 +2017,7 @@ export class TerminalView extends ItemView {
           params: FindComponent$.Params,
           incremental = false,
         ): void => {
+          if (this.find?.[1] !== props) return;
           const finder = this.emulator?.addons.search;
           if (!finder) {
             return;
@@ -2022,23 +2042,21 @@ export class TerminalView extends ItemView {
             /* @__PURE__ */ activeSelf(contentEl).console.debug(error);
             empty = true;
           }
-          if (empty) {
-            if (this.find) {
-              this.find[1].results = "";
-            }
-          }
+          if (empty) props.results = "";
         },
         optional: { anchor?: Element } = {};
       assignExact(optional, "anchor", contentEl.firstElementChild ?? void 0);
-      const props = svelteState({
+      const props = svelteState<FindComponent$.Props>({
         initialFocus: true,
         i18nt: i18n.t.bind(i18n), // `bind` to preserve the context for potential i18n features that rely on it
         onClose: () => {
+          if (this.find?.[1] !== props) return;
           this.find = null;
         },
         onFind,
         onParamsChanged: (params: FindComponent$.Params) => {
-          this.emulator?.addons.search.clearDecorations();
+          if (this.find?.[1] !== props) return;
+          stopFindSearch(this.emulator?.addons.search);
           onFind("previous", params);
         },
       });
@@ -2270,11 +2288,6 @@ export class TerminalView extends ItemView {
                   emulator.reopen();
                   emulator.resize(false).catch(warn);
                 }),
-                () => {
-                  if (this.find) {
-                    this.find[1].results = "";
-                  }
-                },
               ),
               dragAndDrop: new DragAndDropAddon(
                 context,
@@ -2612,6 +2625,8 @@ export class TerminalView extends ItemView {
         );
         renderer.use(settings.value.preferredRenderer);
         search.onDidChangeResults((results0) => {
+          const find = this.find;
+          if (this.emulator !== emulator || !find) return;
           const { resultIndex, resultCount } = results0,
             results =
               resultIndex === -1 && resultCount > 0
@@ -2626,9 +2641,7 @@ export class TerminalView extends ItemView {
                       index: resultIndex + 1,
                     },
                   });
-          if (this.find) {
-            this.find[1].results = results;
-          }
+          find[1].results = results;
         });
 
         this.emulator = emulator;
@@ -2648,6 +2661,24 @@ export class TerminalView extends ItemView {
       });
     });
   }
+}
+
+function stopFindSearch(search: SearchAddon | undefined): void {
+  if (!search) return;
+  // SearchAddon 0.16 leaves its pending refresh timer running after clearing
+  // the cached term. That callback would search for undefined and clear the
+  // selection. Cancel it too while this private timer is available.
+  const timeout =
+    "_highlightTimeout" in search ? search._highlightTimeout : null;
+  if (
+    timeout !== null &&
+    typeof timeout === "object" &&
+    "clear" in timeout &&
+    typeof timeout.clear === "function"
+  ) {
+    Reflect.apply(timeout.clear, timeout, []);
+  }
+  search.clearDecorations();
 }
 
 function restoresHistory(profile: Settings.Profile): boolean {
