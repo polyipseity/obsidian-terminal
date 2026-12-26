@@ -51,12 +51,6 @@ import { readFileSync } from "node:fs";
 const /** The at-rules of the stylesheet: what must hold of the device for their rules to apply. */
   MOTION = "@media (prefers-reduced-motion: no-preference)",
   HOVER = "@media (hover: hover)",
-  /** Whether the browser can place a box from another element (Chromium 125 and later). */
-  ANCHORS = "@supports (left: anchor(left))",
-  /** Whether it can also keep an anchor's name to one element (Chromium 131 and later). */
-  SCOPES = "@supports (anchor-scope: --tts-icon)",
-  /** Whether it cannot (before Chromium 131): a box's frame stays its container. */
-  UNSCOPED = "@supports not (anchor-scope: --tts-icon)",
   /** Whether the browser can make a colour from another (relative colour, Chromium 119 and later). */
   COLOURS = "@supports (color: oklch(from red l c h))",
   /** Between the at-rules a rule sits in, from the outermost. */
@@ -64,7 +58,8 @@ const /** The at-rules of the stylesheet: what must hold of the device for their
   /** How far an icon beside a title is lowered: `--tts-down` on its container. */
   LOWERING = "var(--tts-drop, calc(var(--tab-font-size, 13px) * 0.06))",
   /** The same on the drawing, as a margin above that the one below takes back. */
-  CARRIED = "var(--tts-down, 0px) calc(-1 * var(--tts-down, 0px))",
+  CARRIED_TOP = "var(--tts-down, 0px)",
+  CARRIED_BOTTOM = "calc(-1 * var(--tts-down, 0px))",
   /** The prompt's colour where the browser can make it: the theme's green, its chroma multiplied in OKLCH. */
   VIVID =
     "oklch(from var(--color-green) l calc(c * var(--tts-prompt-chroma)) h)";
@@ -276,13 +271,19 @@ interface Rule {
   /** The at-rules the rule sits in, from the outermost, or an empty string. */
   readonly at: string;
 }
+interface Registration {
+  readonly at: string;
+  readonly body: string;
+  readonly prelude: string;
+}
 interface Sheet {
   readonly rules: readonly Rule[];
   readonly keyframes: ReadonlyMap<string, string>;
+  readonly registrations: readonly Registration[];
 }
 
-/** Splits on commas that are not inside parentheses. */
-function splitSelectors(text: string): readonly string[] {
+/** Splits at separators outside parentheses. */
+function splitTopLevel(text: string, separator: "," | " "): readonly string[] {
   const found: string[] = [];
   let depth = 0,
     current = "";
@@ -292,7 +293,7 @@ function splitSelectors(text: string): readonly string[] {
     } else if (char === ")") {
       depth -= 1;
     }
-    if (char === "," && depth === 0) {
+    if (char === separator && depth === 0) {
       found.push(current);
       current = "";
     } else {
@@ -300,8 +301,13 @@ function splitSelectors(text: string): readonly string[] {
     }
   }
   found.push(current);
+  return found;
+}
+
+/** Splits a selector list and puts each selector on one line. */
+function splitSelectors(text: string): readonly string[] {
   // Prettier breaks a long `:is(...)` over lines; read it as one line.
-  return found.map((selector) =>
+  return splitTopLevel(text, ",").map((selector) =>
     selector
       .replace(/\s+/gu, " ")
       .replace(/\( /gu, "(")
@@ -330,6 +336,7 @@ function blockEnd(css: string, open: number): number {
 function parse(source: string): Sheet {
   const rules: Rule[] = [],
     keyframes = new Map<string, string>(),
+    registrations: Registration[] = [],
     walk = (css: string, at: string): void => {
       let cursor = 0;
       for (;;) {
@@ -342,6 +349,8 @@ function parse(source: string): Sheet {
           body = css.slice(open + 1, close);
         if (prelude.startsWith("@keyframes")) {
           keyframes.set(prelude.slice("@keyframes".length).trim(), body);
+        } else if (/^@property\b/u.test(prelude)) {
+          registrations.push({ at, body, prelude });
         } else if (prelude.startsWith("@")) {
           walk(body, at === "" ? prelude : `${at}${INSIDE}${prelude}`);
         } else {
@@ -350,8 +359,8 @@ function parse(source: string): Sheet {
         cursor = close + 1;
       }
     };
-  walk(source.replace(/\/\*[\s\S]*?\*\//gu, ""), "");
-  return { keyframes, rules };
+  walk(source, "");
+  return { keyframes, registrations, rules };
 }
 
 /**
@@ -365,27 +374,26 @@ function tight(value: string): string {
     .replace(/ \)/gu, ")");
 }
 
-/** What a block declares, by property. */
+/** What a block declares, in the order of the last declaration of each property. */
 function declarations(body: string): ReadonlyMap<string, string> {
-  return new Map(
-    body
-      .split(";")
-      .map((declaration) => declaration.trim())
-      .filter(Boolean)
-      .map((declaration) => {
-        const colon = declaration.indexOf(":");
-        if (colon < 0 || declaration.includes("!important")) {
-          throw new Error(`cannot read "${declaration}"`);
-        }
-        return [
-          declaration.slice(0, colon).trim(),
-          declaration
-            .slice(colon + 1)
-            .replace(/\s+/gu, " ")
-            .trim(),
-        ];
-      }),
-  );
+  const found = new Map<string, string>();
+  for (const declaration of body
+    .split(";")
+    .map((part) => part.trim())
+    .filter(Boolean)) {
+    const colon = declaration.indexOf(":");
+    if (colon < 0 || declaration.includes("!important")) {
+      throw new Error(`cannot read "${declaration}"`);
+    }
+    const property = declaration.slice(0, colon).trim(),
+      value = declaration
+        .slice(colon + 1)
+        .replace(/\s+/gu, " ")
+        .trim();
+    found.delete(property);
+    found.set(property, value);
+  }
+  return found;
 }
 
 type Pseudo = "after" | "before" | null;
@@ -584,7 +592,8 @@ const css = readFileSync(
     ),
     "utf8",
   ),
-  sheet = parse(css),
+  source = css.replace(/\/\*[\s\S]*?\*\//gu, ""),
+  sheet = parse(source),
   /** The rules in the order of the stylesheet. */
   READ: readonly ReadRule[] = sheet.rules.map((rule) => ({
     at: rule.at,
@@ -624,21 +633,19 @@ interface Scene {
   readonly pop: TabStatusDisplay | null;
   /** Whether a new title slides in. */
   readonly title: boolean;
-  /** In the root split of a window, where the tab has a title, or in a sidebar. */
+  /** The named split around the tab, if any. */
   readonly split:
     | "mod-left-split"
     | "mod-primary-split"
     | "mod-right-split"
     | "mod-root"
-    | "mod-secondary-split";
+    | "mod-secondary-split"
+    | null;
+  readonly stacked: boolean;
   readonly light: boolean;
   readonly active: boolean;
   /** The user asked the system for less motion. */
   readonly still: boolean;
-  /** The browser cannot place a box from another element (before Chromium 125). */
-  readonly old: boolean;
-  /** It can, but cannot keep an anchor's name to one element (Chromium 125 to 130). */
-  readonly unscoped: boolean;
   /**
    * The browser cannot make a colour from another (before Chromium 119), so
    * the prompt is the theme's green as it is.
@@ -657,16 +664,15 @@ const PLAIN: Scene = {
   icon: "bezel",
   light: false,
   motion: "still",
-  old: false,
   plainGreen: false,
   pointer: false,
   pop: null,
   size: TAB_ICON_SIZE,
   split: "mod-root",
+  stacked: false,
   status: null,
   still: false,
   title: false,
-  unscoped: false,
 };
 
 /** Every motion a header can carry; `null` is Program status None. */
@@ -722,9 +728,24 @@ function view(over: Partial<Scene> = {}): View {
       [inner],
       { "data-type": "terminal:terminal", ...written, ...pointed },
     ),
-    split = box(scene.split, [header], pointed),
-    body = box(scene.light ? "theme-light" : "theme-dark", [split], pointed),
-    above = [body, split, header],
+    group = scene.stacked
+      ? box("workspace-tabs mod-stacked", [header], pointed)
+      : null,
+    split =
+      scene.split === null
+        ? null
+        : box(scene.split, [group ?? header], pointed),
+    body = box(
+      scene.light ? "theme-light" : "theme-dark",
+      [split ?? group ?? header],
+      pointed,
+    ),
+    above = [
+      body,
+      ...(split ? [split] : []),
+      ...(group ? [group] : []),
+      header,
+    ],
     upTo = [...above, inner, container];
   return {
     container: upTo,
@@ -734,8 +755,6 @@ function view(over: Partial<Scene> = {}): View {
     media: new Set([
       HOVER,
       ...(scene.still ? [] : [MOTION]),
-      ...(scene.old ? [] : [ANCHORS]),
-      ...(scene.old || scene.unscoped ? [UNSCOPED] : [SCOPES]),
       ...(scene.plainGreen ? [] : [COLOURS]),
     ]),
   };
@@ -748,12 +767,17 @@ function view(over: Partial<Scene> = {}): View {
 function declared(
   { media }: View,
   chain: Chain,
-  property: string,
+  property:
+    | string
+    | ((declarations: ReadonlyMap<string, string>) => string | undefined),
   pseudo: Pseudo = null,
 ): string | undefined {
   let won: { readonly value: string; readonly weight: number } | null = null;
   for (const rule of READ) {
-    const value = rule.declarations.get(property);
+    const value =
+      typeof property === "string"
+        ? rule.declarations.get(property)
+        : property(rule.declarations);
     if (
       value === undefined ||
       !(
@@ -774,6 +798,90 @@ function declared(
     }
   }
   return won?.value;
+}
+
+/** The name of a declared property matching a pattern, if any. */
+function declaredProperty(
+  on: View,
+  chain: Chain,
+  pattern: RegExp,
+  pseudo: Pseudo = null,
+): string | undefined {
+  return declared(
+    on,
+    chain,
+    (properties) => [...properties.keys()].find((name) => pattern.test(name)),
+    pseudo,
+  );
+}
+
+/** Physical offsets or margins in top, right, bottom, left order, after the cascade. */
+function physicalSides(
+  on: View,
+  shorthand: "inset" | "margin",
+  pseudo: Pseudo = null,
+): readonly (string | undefined)[] {
+  return ["top", "right", "bottom", "left"].map((side, index) => {
+    const longhand = shorthand === "inset" ? side : `margin-${side}`;
+    return declared(
+      on,
+      on.container,
+      (properties) => {
+        let value: string | undefined;
+        for (const [name, raw] of properties) {
+          if (name === longhand) {
+            value = raw;
+          } else if (name === shorthand) {
+            const values = splitTopLevel(raw, " ");
+            if (values.length > 4) {
+              throw new Error(`cannot read ${shorthand}: ${raw}`);
+            }
+            const [top, right = top, bottom = top, left = right] = values;
+            value = [top, right, bottom, left][index];
+          }
+        }
+        return value;
+      },
+      pseudo,
+    );
+  });
+}
+
+/** A moving box uses its static position and the margins of its shorthand. */
+function expectStaticBoxEdges(on: View, pseudo: Pseudo, label: string): void {
+  expect(physicalSides(on, "inset", pseudo), label).toEqual([
+    "auto",
+    "auto",
+    "auto",
+    "auto",
+  ]);
+  for (const property of [
+    "inset-block",
+    "inset-block-start",
+    "inset-block-end",
+    "inset-inline",
+    "inset-inline-start",
+    "inset-inline-end",
+    "margin-top",
+    "margin-right",
+    "margin-bottom",
+    "margin-left",
+    "margin-block",
+    "margin-block-start",
+    "margin-block-end",
+    "margin-inline",
+    "margin-inline-start",
+    "margin-inline-end",
+  ]) {
+    expect(
+      declared(on, on.container, property, pseudo),
+      `${label} ${property}`,
+    ).toBeUndefined();
+  }
+  expect(
+    declaredProperty(on, on.container, /^padding(?:-|$)/u, pseudo),
+    `${label} padding`,
+  ).toBeUndefined();
 }
 
 /** What an element has of an inherited property: its own, or that of the nearest element around it. */
@@ -808,6 +916,12 @@ const SPLITS = [
   "mod-secondary-split",
 ] as const satisfies readonly Scene["split"][];
 
+const TAB_CONTEXTS: readonly Partial<Scene>[] = [
+  ...SPLITS.map((split) => ({ split })),
+  { split: "mod-root", stacked: true },
+  { split: null },
+];
+
 const MARKS = ["dot", "eye", "badge", "dots"] as const,
   SYMBOLS = ["check", "moon"] as const;
 type Mark = (typeof MARKS)[number];
@@ -836,21 +950,34 @@ function hasBox(on: View, pseudo: Pseudo): boolean {
   return declared(on, on.container, "content", pseudo) !== undefined;
 }
 
-/** `calc(1.5 * var(--tts-u))` as a number of units of the 24-unit drawing. */
-function units(value: string | undefined): number {
-  return Number(
-    /^calc\((?<units>-?[\d.]+) \* var\(--tts-u\)\)$/u.exec(value ?? "")
-      ?.groups?.["units"],
-  );
+/** A length in drawing units. A lowering is accepted only when supplied in those units. */
+function units(
+  value: string | undefined,
+  { down }: { readonly down?: number } = {},
+): number {
+  const found =
+    /^calc\((?<units>-?[\d.]+) \* var\(--tts-u\)(?: (?<sign>[+-]) var\(--tts-down, 0px\))?\)$/u.exec(
+      value ?? "",
+    )?.groups;
+  const length = Number(found?.["units"]),
+    sign = found?.["sign"];
+  if (sign === undefined) {
+    return length;
+  }
+  if (down === undefined) {
+    return Number.NaN;
+  }
+  return length + (sign === "+" ? down : -down);
 }
 
-/** `calc(anchor(left) + 1.5 * var(--tts-u))`: units from that side of the anchor. */
-function unitsFrom(side: "left" | "top", value: string | undefined): number {
-  return Number(
-    new RegExp(
-      `^calc\\(anchor\\(${side}\\) \\+ (?<units>-?[\\d.]+) \\* var\\(--tts-u\\)\\)$`,
-      "u",
-    ).exec(value ?? "")?.groups?.["units"],
+/** The four physical margins of a moving box, in drawing units. */
+function marginUnits(
+  on: View,
+  pseudo: Pseudo,
+  down: number,
+): readonly number[] {
+  return physicalSides(on, "margin", pseudo).map((value) =>
+    units(value, { down }),
   );
 }
 
@@ -915,16 +1042,11 @@ const ACCENT = "var(--interactive-accent)",
     "error",
   ] as const satisfies readonly TabStatusDisplay[];
 
-/**
- * The two boxes that light the dots, as they are laid out on a working tab
- * under "animated": in a browser that cannot place them from the drawing,
- * where their place is counted from the container.
- */
-const MOVING = view({ motion: "animated", old: true, status: "working" }),
+/** The two boxes that light the dots on a working tab under Animated. */
+const MOVING = view({ motion: "animated", status: "working" }),
   LIT = {
     height: units(declared(MOVING, MOVING.container, "height", "before")),
-    left: units(declared(MOVING, MOVING.container, "left", "before")),
-    top: units(declared(MOVING, MOVING.container, "top", "before")),
+    margins: marginUnits(MOVING, "before", 0),
     width: units(declared(MOVING, MOVING.container, "width", "before")),
   };
 
@@ -1781,19 +1903,61 @@ describe("tab-status.css", () => {
       );
     };
 
-  it("sits in no at-rule but the six it is read with", () => {
+  it("uses only the queries for colour, hover and motion", () => {
     expect([...new Set(sheet.rules.map((rule) => rule.at))].sort()).toEqual(
-      [
-        "",
-        COLOURS,
-        HOVER,
-        MOTION,
-        `${MOTION}${INSIDE}${ANCHORS}`,
-        `${MOTION}${INSIDE}${ANCHORS}${INSIDE}${SCOPES}`,
-        `${MOTION}${INSIDE}${UNSCOPED}`,
-      ].sort(),
+      ["", COLOURS, HOVER, MOTION].sort(),
     );
     expect(sheet.rules.length).toBeGreaterThan(25);
+  });
+
+  it("registers the lowering as a length, at the top level", () => {
+    const { at, body, prelude } = one(sheet.registrations, "registration");
+    expect(at).toBe("");
+    expect(prelude).toBe("@property --tts-down");
+    expect(declarations(body)).toEqual(
+      new Map([
+        ["syntax", '"<length>"'],
+        ["inherits", "true"],
+        ["initial-value", "0px"],
+      ]),
+    );
+  });
+
+  it("declares the lowering only on the icon container beside a title", () => {
+    const rules = [
+      ...sheet.rules,
+      ...[...sheet.keyframes.values()].flatMap((body) => parse(body).rules),
+    ];
+    expect(
+      rules
+        .filter((rule) => declarations(rule.body).has("--tts-down"))
+        .map(({ at, selectors }) => ({ at, selectors })),
+    ).toEqual([
+      {
+        at: "",
+        selectors: [
+          '.workspace-tab-header[data-type="terminal:terminal"][data-terminal-size]:is(.mod-root *) .workspace-tab-header-inner-icon',
+        ],
+      },
+    ]);
+  });
+
+  it("uses no anchor positioning", () => {
+    const properties = [
+      "anchor-name",
+      "anchor-scope",
+      "position-anchor",
+      "position-area",
+      "inset-area",
+      "position-try",
+      "position-try-fallbacks",
+      "position-try-order",
+      "position-visibility",
+    ];
+    expect(source).not.toMatch(
+      new RegExp(`\\b(?:${properties.join("|")})\\s*:`, "iu"),
+    );
+    expect(source).not.toMatch(/\banchor(?:-size)?\(/iu);
   });
 
   it("starts every selector at the terminal tab header or at the tab icon", () => {
@@ -2135,8 +2299,6 @@ describe("tab-status.css", () => {
           { light: true },
           { active: true },
           { still: true },
-          { old: true },
-          { unscoped: true },
           { size: null },
           { pop: "done" },
           { title: true },
@@ -2775,9 +2937,14 @@ describe("tab-status.css", () => {
               : [],
           )
           .sort(),
+      POP_STATUSES: readonly ("blocked" | "done" | "error")[] = [
+        "done",
+        "blocked",
+        "error",
+      ],
       /** A new mark of a state that asks for the user, as it pops in under Animated. */
       ringing = (
-        status: "blocked" | "done" | "error",
+        status: (typeof POP_STATUSES)[number],
         over: Partial<Scene> = {},
       ): View => view({ motion: "animated", pop: status, status, ...over }),
       titleFrames = sheet.keyframes.get(TAB_STATUS_KEYFRAMES.title) ?? "",
@@ -2905,7 +3072,7 @@ describe("tab-status.css", () => {
     });
 
     it("pops in only the mark shown, the dot or the eye, under Animated where motion is welcome", () => {
-      for (const status of ["done", "blocked", "error"] as const) {
+      for (const status of POP_STATUSES) {
         const on = view({ motion: "animated", pop: status, status }),
           { mark } = SHOWS[status],
           popping = parts(on.icon, "tts-mk-pop").filter(
@@ -2978,7 +3145,7 @@ describe("tab-status.css", () => {
     });
 
     it("ripples one ring out of a new mark, in its colour, a little after the pop starts, under Animated where motion is welcome", () => {
-      for (const status of ["done", "blocked", "error"] as const) {
+      for (const status of POP_STATUSES) {
         const on = ringing(status),
           of = (property: string): string | undefined =>
             declared(on, on.container, property, "after"),
@@ -3022,23 +3189,19 @@ describe("tab-status.css", () => {
       }
     });
 
-    it("starts the ring at the mark's outer size around its centre, from the container or from the drawing alike", () => {
+    it("starts the ring at the mark's outer size around its centre", () => {
       const { cx, cy, edge, radius, ring } = TAB_ICON_MARKS.dot,
-        outer = 2 * (radius + ring + edge);
-      for (const old of [true, false]) {
-        const on = ringing("done", { old }),
-          of = (property: string): string | undefined =>
-            declared(on, on.container, property, "after"),
-          left = old ? units(of("left")) : unitsFrom("left", of("left")),
-          top = old ? units(of("top")) : unitsFrom("top", of("top")),
-          width = units(of("width")),
-          height = units(of("height"));
-        expect(width, String(old)).toBeCloseTo(outer, 5);
-        expect(height).toBe(width);
-        expect(left + width / 2, String(old)).toBeCloseTo(cx, 5);
-        expect(top + height / 2, String(old)).toBeCloseTo(cy, 5);
-        expect(of("position-anchor")).toBe(old ? undefined : "--tts-icon");
-      }
+        outer = 2 * (radius + ring + edge),
+        on = ringing("done"),
+        of = (property: string): string | undefined =>
+          declared(on, on.container, property, "after"),
+        [top = Number.NaN, , , left = Number.NaN] = marginUnits(on, "after", 0),
+        width = units(of("width")),
+        height = units(of("height"));
+      expect(width).toBeCloseTo(outer, 5);
+      expect(height).toBe(width);
+      expect(left + width / 2).toBeCloseTo(cx, 5);
+      expect(top + height / 2).toBeCloseTo(cy, 5);
     });
 
     it("grows the ring to 2.2 times its size as it fades out, the same in every place", () => {
@@ -3069,68 +3232,45 @@ describe("tab-status.css", () => {
       expect(largest(16)).toBeLessThan(7);
     });
 
-    it("lets the tab's row show the ring while it plays, only where the ring's frame is inside the row", () => {
-      const found = READ.filter(
+    it("adds no overflow declaration on a tab in any pop state", () => {
+      const properties = ["overflow", "overflow-x", "overflow-y"];
+      expect(
+        READ.filter(
           (rule) =>
-            rule.declarations.has("overflow") &&
-            rule.selectors.some((each) =>
-              simplesOf(each).some(
+            properties.some((property) => rule.declarations.has(property)) &&
+            rule.selectors
+              .flatMap(simplesOf)
+              .some(
                 (simple) =>
-                  simple.kind === "class" &&
-                  simple.name === "workspace-tab-header-inner",
+                  simple.kind === "attribute" &&
+                  simple.name === TAB_STATUS_ATTRIBUTES.pop,
               ),
-            ),
         ),
-        rule = one(found, "the rule of the tab's row"),
-        selector = one(rule.selectors, "its selector"),
-        [start, ...more] = selector.compounds;
-      // Where motion is welcome, and where the container stays the frame.
-      expect(rule.at).toBe(`${MOTION}${INSIDE}${UNSCOPED}`);
-      expect([...rule.declarations]).toEqual([["overflow", "visible"]]);
-      // A terminal tab's row, while a pop plays under Animated.
-      expect(selector.pseudo).toBeNull();
-      expect(isTab(start?.simples ?? [])).toBe(true);
-      expect(start?.simples.slice(2)).toEqual([
-        {
-          kind: "attribute",
-          name: TAB_STATUS_ATTRIBUTES.motion,
-          value: "animated",
-        },
-        { kind: "attribute", name: TAB_STATUS_ATTRIBUTES.pop, value: null },
-      ]);
-      expect(more).toEqual([
-        {
-          combinator: " ",
-          simples: [{ kind: "class", name: "workspace-tab-header-inner" }],
-        },
-      ]);
-      const row = (on: View): Chain => on.container.slice(0, -1);
-      for (const split of SPLITS) {
-        for (const over of [
-          { old: true },
-          { unscoped: true },
-        ] satisfies readonly Partial<Scene>[]) {
-          const on = ringing("error", { split, ...over });
-          expect(declared(on, on.container, "position"), split).toBe(
-            "relative",
-          );
-          expect(declared(on, row(on), "overflow"), split).toBe("visible");
-          // Not without the pop, under Still or where motion is not welcome.
-          for (const off of [
-            { pop: null },
-            { motion: "still" },
-            { still: true },
-          ] satisfies readonly Partial<Scene>[]) {
-            const plain = ringing("error", { split, ...over, ...off });
-            expect(
-              declared(plain, row(plain), "overflow"),
-              `${split} ${JSON.stringify({ ...over, ...off })}`,
-            ).toBeUndefined();
+      ).toEqual([]);
+      for (const status of POP_STATUSES) {
+        for (const motion of MOTIONS) {
+          for (const context of TAB_CONTEXTS) {
+            for (const still of [false, true]) {
+              const over = { ...context, motion, still },
+                on = ringing(status, over),
+                drawing = subject(on.icon.slice(0, -1)),
+                label = JSON.stringify({ status, ...over });
+              for (const chain of within(on.header)) {
+                for (const property of properties) {
+                  // Section 8 lets a status mark extend past its SVG in every motion mode.
+                  expect(
+                    declared(on, chain, property),
+                    `${label} ${[...subject(chain).classes].join(" ")} ${property}`,
+                  ).toBe(
+                    subject(chain) === drawing && property === "overflow"
+                      ? "visible"
+                      : undefined,
+                  );
+                }
+              }
+            }
           }
         }
-        // Where the container is no frame, the row is left to clip.
-        const on = ringing("error", { split });
-        expect(declared(on, row(on), "overflow"), split).toBeUndefined();
       }
     });
 
@@ -3263,55 +3403,36 @@ describe("tab-status.css", () => {
       ]);
     });
 
-    it("places the boxes from the drawing where the browser can, at the same distances", () => {
-      const on = view({ motion: "animated", status: "working" }),
-        drawing = on.icon.slice(0, -1);
-      expect(declared(on, drawing, "anchor-name")).toBe("--tts-icon");
-      for (const pseudo of ["before", "after"] as const) {
+    it.each([
+      ["first dot box", MOVING, "before"],
+      ["second dot box", MOVING, "after"],
+      ["ring", ringing("done"), "after"],
+    ] satisfies readonly (readonly [string, View, Pseudo])[])(
+      "fills the 24-unit drawing with the %s margin box",
+      (_label, on, pseudo) => {
+        // Lower by one unit so the vertical margins must cancel it out.
         const of = (property: string): string | undefined =>
-          declared(on, on.container, property, pseudo);
-        expect(of("position-anchor")).toBe("--tts-icon");
-        expect(unitsFrom("left", of("left"))).toBe(LIT.left);
-        expect(unitsFrom("top", of("top"))).toBe(LIT.top);
-      }
-      // An older browser has the same boxes, counted from the container.
-      const old = view({
-        motion: "animated",
-        old: true,
-        status: "working",
-      });
-      expect(declared(old, old.icon.slice(0, -1), "anchor-name")).toBe(
-        undefined,
-      );
-      for (const pseudo of ["before", "after"] as const) {
-        expect(
-          declared(old, old.container, "position-anchor", pseudo),
-        ).toBeUndefined();
-        expect(units(declared(old, old.container, "left", pseudo))).toBe(
-          LIT.left,
-        );
-      }
-      // And nothing is an anchor where nothing moves.
-      for (const status of [null, ...STATUSES]) {
-        const rest = view({ status });
-        expect(
-          declared(rest, rest.icon.slice(0, -1), "anchor-name"),
-        ).toBeUndefined();
-      }
-    });
+            declared(on, on.container, property, pseudo),
+          [
+            top = Number.NaN,
+            right = Number.NaN,
+            bottom = Number.NaN,
+            left = Number.NaN,
+          ] = marginUnits(on, pseudo, 1);
+        expect(left + units(of("width")) + right).toBeCloseTo(24, 6);
+        expect(top + units(of("height")) + bottom).toBeCloseTo(24, 6);
+      },
+    );
 
-    it("takes the boxes out of the tab's rounded clip: where they are placed from the drawing, a working tab's container is no frame", () => {
+    it("takes the moving boxes out of the tab's rounded clip", () => {
       const found = READ.filter(
           (rule) => rule.declarations.get("position") === "static",
         ),
         rule = one(found, "the rule that declares position: static"),
         selector = one(rule.selectors, "its selector"),
         [start, ...more] = selector.compounds;
-      // Inside the query for motion, in it inside the one for anchors, and
-      // in that inside the one for an anchor's name kept to its own icon:
-      // the boxes' frame may then hold other terminal tabs.
-      expect(rule.at).toBe(`${MOTION}${INSIDE}${ANCHORS}${INSIDE}${SCOPES}`);
-      expect([...rule.declarations.keys()]).toEqual(["position"]);
+      expect(rule.at).toBe(MOTION);
+      expect([...rule.declarations]).toEqual([["position", "static"]]);
       // The container itself, not one of its boxes, on a real tab header only.
       expect(selector.pseudo).toBeNull();
       expect(isTab(start?.simples ?? [])).toBe(true);
@@ -3348,23 +3469,12 @@ describe("tab-status.css", () => {
         ),
       ).toEqual([]);
 
-      for (const split of SPLITS) {
-        const on = view({ motion: "animated", split, status: "working" });
-        expect(declared(on, on.container, "position"), split).toBe("static");
-        // The boxes are still there, placed from the drawing and not from a frame.
-        for (const pseudo of ["before", "after"] as const) {
-          const of = (property: string): string | undefined =>
-            declared(on, on.container, property, pseudo);
-          expect(of("position")).toBe("absolute");
-          expect(of("position-anchor")).toBe("--tts-icon");
-          expect(unitsFrom("left", of("left"))).toBe(LIT.left);
-          expect(unitsFrom("top", of("top"))).toBe(LIT.top);
-        }
-        expect(declared(on, on.icon.slice(0, -1), "anchor-name")).toBe(
-          "--tts-icon",
-        );
-        // And the drawing's name goes no further than its own container.
-        expect(declared(on, on.container, "anchor-scope")).toBe("--tts-icon");
+      for (const context of TAB_CONTEXTS) {
+        const on = view({ ...context, motion: "animated", status: "working" });
+        expect(
+          declared(on, on.container, "position"),
+          JSON.stringify(context),
+        ).toBe("static");
       }
       // Nothing above the container is made a frame in its place, or a clip.
       const on = view({ motion: "animated", status: "working" });
@@ -3385,31 +3495,9 @@ describe("tab-status.css", () => {
         return declared(on, on.container, "position");
       };
       for (const split of SPLITS) {
-        // A browser that cannot place the boxes from the drawing counts from the container.
-        expect(
-          frame({ motion: "animated", old: true, split, status: "working" }),
-        ).toBe("relative");
-        // One that can, but would find the drawing of another tab from a wider frame.
-        expect(
-          frame({
-            motion: "animated",
-            split,
-            status: "working",
-            unscoped: true,
-          }),
-        ).toBe("relative");
         // Reduced motion: no boxes at all.
         expect(
           frame({ motion: "animated", split, status: "working", still: true }),
-        ).toBe("relative");
-        expect(
-          frame({
-            motion: "animated",
-            old: true,
-            split,
-            status: "working",
-            still: true,
-          }),
         ).toBe("relative");
       }
       for (const status of [null, ...STATUSES]) {
@@ -3425,139 +3513,66 @@ describe("tab-status.css", () => {
       }
     });
 
-    it("shows the boxes that left the clip always: the browser would otherwise look, on every frame, whether the drawing is still to be seen", () => {
-      const found = READ.filter((rule) =>
-          rule.declarations.has("position-visibility"),
-        ),
-        rule = one(found, "the rule that declares position-visibility");
-      // Only where the container is no frame: the same three queries.
-      expect(rule.at).toBe(`${MOTION}${INSIDE}${ANCHORS}${INSIDE}${SCOPES}`);
-      expect([...rule.declarations]).toEqual([
-        ["position-visibility", "always"],
-      ]);
-      // Both boxes of a real tab header.
-      expect(rule.selectors.map((selector) => selector.pseudo).sort()).toEqual([
-        "after",
-        "before",
-      ]);
-      for (const selector of rule.selectors) {
-        expect(isTab(selector.compounds[0]?.simples ?? [])).toBe(true);
-        expect(
-          simplesOf(selector).filter(
-            (simple) =>
-              simple.kind === "class" && simple.name.startsWith("tts-"),
-          ),
-        ).toEqual([]);
-      }
-      const shown = (
-        over: Partial<Scene>,
-        pseudo: "after" | "before",
-      ): string | undefined => {
-        const on = view(over);
-        return declared(on, on.container, "position-visibility", pseudo);
-      };
-      for (const pseudo of ["before", "after"] as const) {
-        for (const split of SPLITS) {
-          const on: Partial<Scene> = {
-            motion: "animated",
-            split,
-            status: "working",
-          };
-          // Wherever the container is no frame, and nowhere else.
-          expect(
-            declared(view(on), view(on).container, "position"),
-            split,
-          ).toBe("static");
-          expect(shown(on, pseudo), split).toBe("always");
-          for (const over of [
-            { old: true },
-            { unscoped: true },
-            { still: true },
-          ] satisfies readonly Partial<Scene>[]) {
-            expect(
-              shown(
-                { motion: "animated", split, status: "working", ...over },
-                pseudo,
+    it("lowers only the drawing with physical margins while a box moves in the root split", () => {
+      const rule = one(
+          READ.filter(
+            ({ declarations, selectors }) =>
+              selectors.some(({ pseudo }) => pseudo === null) &&
+              [...declarations.keys()].some((name) =>
+                /^margin(?:-|$)/u.test(name),
               ),
-              JSON.stringify(over),
-            ).toBeUndefined();
-          }
-        }
-        for (const status of [null, ...STATUSES]) {
-          for (const motion of MOTIONS) {
-            if (status === "working" && motion === "animated") {
-              continue;
-            }
-            expect(
-              shown({ motion, status }, pseudo),
-              `${String(status)} ${String(motion)}`,
-            ).toBeUndefined();
-          }
-        }
-      }
-    });
-
-    it("keeps the icon as low while its container is no frame: the drawing carries the lowering, and takes it back below", () => {
-      const found = READ.filter((rule) =>
-          [...rule.declarations.keys()].some((name) =>
-            name.startsWith("margin"),
           ),
+          "the rule that gives an element margins",
         ),
-        rule = one(found, "the rule that declares a margin"),
-        selector = one(rule.selectors, "its selector");
-      // Only where the container is no frame: the same three queries.
-      expect(rule.at).toBe(`${MOTION}${INSIDE}${ANCHORS}${INSIDE}${SCOPES}`);
-      // As much above as is taken back below: the container stays as tall.
-      expect([...rule.declarations]).toEqual([["margin-block", CARRIED]]);
-      // The drawing of a real tab header.
-      expect(selector.pseudo).toBeNull();
-      expect(isTab(selector.compounds[0]?.simples ?? [])).toBe(true);
-      expect(selector.compounds.slice(1)).toEqual([
-        {
-          combinator: " ",
-          simples: [{ kind: "class", name: "workspace-tab-header-inner-icon" }],
-        },
-        { combinator: ">", simples: [{ kind: "class", name: "svg-icon" }] },
+        selector = one(rule.selectors, "the selector that lowers the drawing");
+      expect(selector.compounds.at(-1)).toEqual({
+        combinator: ">",
+        simples: [{ kind: "class", name: "svg-icon" }],
+      });
+      expect([...rule.declarations]).toEqual([
+        ["margin-top", CARRIED_TOP],
+        ["margin-bottom", CARRIED_BOTTOM],
       ]);
 
-      // An offset counts on a positioned element only. So wherever the
-      // container is none, the drawing has the lowering, and nowhere else:
-      // the icon is lowered once, whatever the program reports.
-      const browsers = [
-        {},
-        { old: true },
-        { unscoped: true },
-        { still: true },
-        { old: true, still: true },
-      ] satisfies readonly Partial<Scene>[];
-      let loose = 0;
-      for (const split of SPLITS) {
-        for (const status of [null, ...STATUSES]) {
+      const contexts: readonly Partial<Scene>[] = [
+          ...TAB_CONTEXTS,
+          { size: null, split: "mod-root" },
+        ],
+        scenes = [
+          ...[null, ...STATUSES].map((status) => ({ pop: null, status })),
+          ...POP_STATUSES.map((status) => ({ pop: status, status })),
+        ];
+      for (const context of contexts) {
+        for (const { pop, status } of scenes) {
           for (const motion of MOTIONS) {
-            for (const browser of browsers) {
-              const on = view({ motion, split, status, ...browser }),
+            for (const still of [false, true]) {
+              const scene = { ...context, motion, pop, status, still },
+                on = view(scene),
                 drawing = on.icon.slice(0, -1),
-                frame = declared(on, on.container, "position"),
-                label = `${split} ${String(status)} ${String(motion)} ${JSON.stringify(browser)}`;
-              expect(["relative", "static"], label).toContain(frame);
-              expect(declared(on, drawing, "margin-block"), label).toBe(
-                frame === "static" ? CARRIED : undefined,
+                lowered =
+                  context.split === "mod-root" &&
+                  context.size !== null &&
+                  !still &&
+                  motion === "animated" &&
+                  (status === "working" || pop !== null),
+                label = JSON.stringify(scene);
+              expect(
+                declaredProperty(on, on.container, /^margin(?:-|$)/u),
+                label,
+              ).toBeUndefined();
+              expect(declared(on, drawing, "margin-top"), label).toBe(
+                lowered ? CARRIED_TOP : undefined,
               );
-              if (frame === "static") {
-                loose++;
-                // The same lowering as the container's offset: none in a sidebar.
-                expect(inherited(on, drawing, "--tts-down"), label).toBe(
-                  split === "mod-root" ? LOWERING : undefined,
+              expect(declared(on, drawing, "margin-bottom"), label).toBe(
+                lowered ? CARRIED_BOTTOM : undefined,
+              );
+              if (lowered) {
+                expect(declared(on, on.container, "--tts-down"), label).toBe(
+                  LOWERING,
                 );
               }
-              // By a margin alone: a positioned or a moved drawing would be
-              // painted over the box that comes before it, and a box does
-              // not follow a drawing that is moved.
               for (const property of [
                 "inset",
-                "margin",
-                "margin-bottom",
-                "margin-top",
                 "position",
                 "top",
                 "transform",
@@ -3573,93 +3588,70 @@ describe("tab-status.css", () => {
           }
         }
       }
-      // A working tab under the moving dots, in each of the five places.
-      expect(loose).toBe(SPLITS.length);
     });
 
-    it("keeps the name of a drawing to its own icon wherever it is an anchor", () => {
-      for (const unscoped of [false, true]) {
-        const on = view({
-          motion: "animated",
-          status: "working",
-          unscoped,
-        });
-        // Declared with the anchor; a browser that does not know it drops it.
-        expect(declared(on, on.container, "anchor-scope")).toBe(
-          declared(on, on.icon.slice(0, -1), "anchor-name"),
-        );
-        for (const pseudo of ["before", "after"] as const) {
-          expect(declared(on, on.container, "position-anchor", pseudo)).toBe(
-            "--tts-icon",
-          );
-          expect(
-            declared(on, on.container, "anchor-scope", pseudo),
-          ).toBeUndefined();
-        }
-      }
-      // No anchor, no scope.
-      for (const over of [
-        { motion: "animated", old: true, status: "working" },
-        { motion: "animated", status: "working", still: true },
-        { motion: "still", status: "working" },
-        { motion: "animated", status: "done" },
-        { motion: "animated", status: null },
-      ] satisfies readonly Partial<Scene>[]) {
-        const on = view({ ...over });
-        expect(
-          declared(on, on.container, "anchor-scope"),
-          JSON.stringify(over),
-        ).toBeUndefined();
-      }
-      const scoped = READ.filter((rule) =>
-        rule.declarations.has("anchor-scope"),
-      );
-      expect(one(scoped, "the rule that scopes the name").at).toBe(
-        `${MOTION}${INSIDE}${ANCHORS}`,
-      );
-    });
-
-    it("places the ring as the dots' boxes are placed: from the drawing and out of the tab's clip where the browser can, from the container elsewhere", () => {
-      for (const status of ["done", "blocked", "error"] as const) {
-        for (const split of SPLITS) {
-          const on = ringing(status, { split }),
-            drawing = on.icon.slice(0, -1),
-            label = `${status} ${split}`;
-          expect(declared(on, drawing, "anchor-name"), label).toBe(
-            "--tts-icon",
-          );
-          expect(declared(on, on.container, "anchor-scope"), label).toBe(
-            "--tts-icon",
-          );
+    it("uses the ring's static position only while a pop plays under Animated", () => {
+      const off: readonly Partial<Scene>[] = [
+        { pop: null },
+        { motion: "still" },
+        { motion: null },
+        { still: true },
+      ];
+      for (const status of POP_STATUSES) {
+        for (const context of TAB_CONTEXTS) {
+          const on = ringing(status, context),
+            label = JSON.stringify({ status, ...context });
           expect(declared(on, on.container, "position"), label).toBe("static");
-          expect(
-            declared(on, on.container, "position-visibility", "after"),
-            label,
-          ).toBe("always");
-          // Lowered by the drawing while the container is no frame.
-          expect(declared(on, drawing, "margin-block"), label).toBe(CARRIED);
-          for (const over of [
-            { old: true },
-            { unscoped: true },
-          ] satisfies readonly Partial<Scene>[]) {
-            const frame = ringing(status, { split, ...over });
+          expect(declared(on, on.container, "position", "after"), label).toBe(
+            "absolute",
+          );
+          expectStaticBoxEdges(on, "after", label);
+          expect(physicalSides(on, "margin", "after"), label).toEqual([
+            "calc(-1.2 * var(--tts-u) + var(--tts-down, 0px))",
+            "calc(-1.2 * var(--tts-u))",
+            "calc(16.8 * var(--tts-u) - var(--tts-down, 0px))",
+            "calc(16.8 * var(--tts-u))",
+          ]);
+          for (const over of off) {
+            const plain = ringing(status, { ...context, ...over });
             expect(
-              declared(frame, frame.container, "position"),
+              declared(plain, plain.container, "position"),
               `${label} ${JSON.stringify(over)}`,
             ).toBe("relative");
-            expect(
-              declared(frame, frame.icon.slice(0, -1), "margin-block"),
-              `${label} ${JSON.stringify(over)}`,
-            ).toBeUndefined();
           }
         }
       }
-      // Once it is over, nothing of it stays: the attribute is gone.
-      const after = view({ motion: "animated", status: "done" });
-      expect(declared(after, after.container, "position")).toBe("relative");
-      expect(
-        declared(after, after.icon.slice(0, -1), "anchor-name"),
-      ).toBeUndefined();
+    });
+
+    it("places and sizes both dot boxes by their static position in every tab context", () => {
+      for (const context of TAB_CONTEXTS) {
+        const on = view({ ...context, motion: "animated", status: "working" });
+        for (const pseudo of ["before", "after"] as const) {
+          const label = `${JSON.stringify(context)} ::${pseudo}`,
+            of = (property: string): string | undefined =>
+              declared(on, on.container, property, pseudo);
+          expect(hasBox(on, pseudo), label).toBe(true);
+          expect(of("position"), label).toBe("absolute");
+          expectStaticBoxEdges(on, pseudo, label);
+          expect(
+            declaredProperty(
+              on,
+              on.container,
+              /^border(?!-radius$)(?:-|$)/u,
+              pseudo,
+            ),
+            `${label} border`,
+          ).toBeUndefined();
+          expect(physicalSides(on, "margin", pseudo), label).toEqual([
+            "calc(1.339 * var(--tts-u) + var(--tts-down, 0px))",
+            "calc(1.339 * var(--tts-u))",
+            "calc(19.339 * var(--tts-u) - var(--tts-down, 0px))",
+            "calc(19.339 * var(--tts-u))",
+          ]);
+          expect(units(of("width")), label).toBe(LIT.width);
+          expect(units(of("height")), label).toBe(LIT.height);
+        }
+      }
     });
 
     it("moves nothing for any other status, nor without loop", () => {
@@ -3682,27 +3674,23 @@ describe("tab-status.css", () => {
       }
     });
 
-    it("lays the two boxes out in the container, as large as a lit dot, around the last dot's centre", () => {
+    it("puts the two boxes around the last dot's centre, as large as a lit dot", () => {
       const last = place(
-        subject(one(parts(MOVING.icon, "tts-mk-dots"), "dots")),
-      );
-      // One unit of the drawing, at whatever size the icon is drawn; the container is the boxes' frame.
+          subject(one(parts(MOVING.icon, "tts-mk-dots"), "dots")),
+        ),
+        [top = Number.NaN, , , left = Number.NaN] = LIT.margins;
+      // One unit of the drawing, at whatever size the icon is drawn.
       expect(declared(MOVING, MOVING.container, "--tts-u")).toBe(
         "calc(var(--icon-size) / 24)",
       );
-      expect(declared(MOVING, MOVING.container, "position")).toBe("relative");
       expect(LIT.width).toBeCloseTo(2 * dots.radius * dots.peak, 6);
       expect(LIT.height).toBe(LIT.width);
-      expect(LIT.left + LIT.width / 2).toBeCloseTo(last.x, 6);
-      expect(LIT.top + LIT.height / 2).toBeCloseTo(last.y, 6);
-      for (const pseudo of ["before", "after"] as const) {
+      expect(left + LIT.width / 2).toBeCloseTo(last.x, 6);
+      expect(top + LIT.height / 2).toBeCloseTo(last.y, 6);
+      const boxes: readonly Pseudo[] = ["before", "after"];
+      for (const pseudo of boxes) {
         const of = (property: string): string | undefined =>
           declared(MOVING, MOVING.container, property, pseudo);
-        // The two are the same box.
-        for (const [property, value] of Object.entries(LIT)) {
-          expect(units(of(property)), property).toBe(value);
-        }
-        expect(of("position")).toBe("absolute");
         // A disc of the state's colour, which takes no click from the tab.
         expect(of("border-radius")).toBe("50%");
         expect(of("background")).toBe("var(--tts-st)");
