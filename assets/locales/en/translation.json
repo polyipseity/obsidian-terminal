@@ -495,6 +495,7 @@
     "python-status-unverified": "The plugin's Python could not be verified on this device. Recheck to confirm ConPTY availability.",
     "python-status-unverified-errno": "Windows refused to start '{{executable}}' ({{errno}}); security software or policy may be blocking it. Recheck to try again.",
     "right-click-action": "Right-click action",
+    "right-click-action-description": "When a program in the terminal uses the mouse, such as Claude Code or vim with mouse mode on, right-click goes to that program. Hold Shift while right-clicking to use this action anyway.",
     "right-click-action-options": {
       "copyPaste": "Copy/paste",
       "default": "Default",

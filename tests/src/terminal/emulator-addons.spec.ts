@@ -16,6 +16,8 @@
  * - SynchronizedOutputScrollAddon: scroll position preservation across DEC 2026
  *   synchronized output blocks via queueMicrotask (xterm.js issue #5801 workaround)
  * - RendererAddon: WebGL context loss, visibility, and release on disposal
+ * - RightClickActionAddon: clipboard actions and context menu handling with
+ *   mouse tracking and the Shift override
  * - DragAndDropAddon: vault drags (read from Obsidian's drag manager), files
  *   from the system and lists of file URIs (VS Code's own list first) pasted
  *   as absolute paths, one paste per drop (one per path on Windows) and drop
@@ -62,6 +64,7 @@ import {
   FollowThemeAddon,
   ProgramStatusAddon,
   RendererAddon,
+  RightClickActionAddon,
   SynchronizedOutputScrollAddon,
   VaultFileLinksAddon,
 } from "../../../src/terminal/emulator-addons.js";
@@ -3081,6 +3084,118 @@ describe("IME composition ordering on Linux and macOS", () => {
     vi.runAllTimers();
 
     expect(sent.mock.calls.flat()).toEqual(["동", "\x1b\r"]);
+  });
+});
+
+describe("RightClickActionAddon", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function setup(
+    action: RightClickActionAddon.Action,
+    mouseTrackingMode: Terminal["modes"]["mouseTrackingMode"],
+  ) {
+    const clipboard = {
+      readText: vi.fn().mockResolvedValue("clipboard text"),
+      writeText: vi.fn().mockResolvedValue(undefined),
+    };
+    vi.stubGlobal("navigator", { clipboard });
+    const terminal = {
+      element: document.createElement("div"),
+      modes: { mouseTrackingMode },
+      hasSelection: vi.fn().mockReturnValue(false),
+      getSelection: vi.fn().mockReturnValue("selected text"),
+      clearSelection: vi.fn(),
+      paste: vi.fn(),
+    };
+    const addon = new RightClickActionAddon(() => action);
+    // activate takes a full Terminal; the fake supplies only what this addon uses.
+    addon.activate(terminal as unknown as Terminal);
+    async function rightClick(shiftKey = false) {
+      const event = new MouseEvent("contextmenu", {
+        bubbles: true,
+        cancelable: true,
+        shiftKey,
+      });
+      terminal.element.dispatchEvent(event);
+      await tick();
+      return event;
+    }
+    return { addon, clipboard, terminal, rightClick };
+  }
+
+  it("consumes a right-click without pasting when mouse tracking turns on", async () => {
+    const { clipboard, terminal, rightClick } = setup("copyPaste", "none");
+    terminal.modes.mouseTrackingMode = "any";
+    expect((await rightClick()).defaultPrevented).toBe(true);
+    expect(clipboard.readText).not.toHaveBeenCalled();
+    expect(terminal.paste).not.toHaveBeenCalled();
+  });
+
+  it("pastes once on Shift-right-click during mouse tracking", async () => {
+    const { terminal, rightClick } = setup("copyPaste", "any");
+    const event = await rightClick(true);
+    expect(event.defaultPrevented).toBe(true);
+    expect(terminal.paste).toHaveBeenCalledExactlyOnceWith("clipboard text");
+  });
+
+  it("pastes once on right-click without mouse tracking", async () => {
+    const { terminal, rightClick } = setup("copyPaste", "none");
+    await rightClick();
+    expect(terminal.paste).toHaveBeenCalledExactlyOnceWith("clipboard text");
+  });
+
+  it("leaves the xterm selection alone during mouse tracking", async () => {
+    const { clipboard, terminal, rightClick } = setup("copyPaste", "any");
+    terminal.hasSelection.mockReturnValue(true);
+    await rightClick();
+    expect(clipboard.writeText).not.toHaveBeenCalled();
+    expect(terminal.clearSelection).not.toHaveBeenCalled();
+  });
+
+  it("copies and clears the xterm selection on Shift-right-click", async () => {
+    const { clipboard, terminal, rightClick } = setup("copyPaste", "any");
+    terminal.hasSelection.mockReturnValue(true);
+    await rightClick(true);
+    expect(clipboard.writeText).toHaveBeenCalledExactlyOnceWith(
+      "selected text",
+    );
+    expect(terminal.clearSelection).toHaveBeenCalledOnce();
+    expect(terminal.paste).not.toHaveBeenCalled();
+  });
+
+  it("skips the paste action during vt200 mouse tracking", async () => {
+    const { clipboard, terminal, rightClick } = setup("paste", "vt200");
+    await rightClick();
+    expect(clipboard.readText).not.toHaveBeenCalled();
+    expect(terminal.paste).not.toHaveBeenCalled();
+  });
+
+  it("consumes a right-click for the nothing action during mouse tracking", async () => {
+    const { clipboard, terminal, rightClick } = setup("nothing", "any");
+    expect((await rightClick()).defaultPrevented).toBe(true);
+    expect(clipboard.readText).not.toHaveBeenCalled();
+    expect(clipboard.writeText).not.toHaveBeenCalled();
+    expect(terminal.paste).not.toHaveBeenCalled();
+  });
+
+  it("preserves the native menu for the default action during mouse tracking", async () => {
+    const { clipboard, terminal, rightClick } = setup("default", "any");
+    expect((await rightClick()).defaultPrevented).toBe(false);
+    expect(clipboard.readText).not.toHaveBeenCalled();
+    expect(clipboard.writeText).not.toHaveBeenCalled();
+    expect(terminal.hasSelection).not.toHaveBeenCalled();
+    expect(terminal.getSelection).not.toHaveBeenCalled();
+    expect(terminal.clearSelection).not.toHaveBeenCalled();
+    expect(terminal.paste).not.toHaveBeenCalled();
+  });
+
+  it("removes the contextmenu listener on dispose", async () => {
+    const { addon, terminal, rightClick } = setup("paste", "none");
+    addon.dispose();
+    expect((await rightClick()).defaultPrevented).toBe(false);
+    expect(terminal.paste).not.toHaveBeenCalled();
   });
 });
 

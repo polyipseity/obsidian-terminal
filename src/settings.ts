@@ -414,6 +414,7 @@ export class SettingTab extends AdvancedSettingTab<Settings> {
     ui.newSetting(containerEl, (setting) => {
       setting
         .setName(i18n.t("settings.right-click-action"))
+        .setDesc(i18n.t("settings.right-click-action-description"))
         .addDropdown(
           linkSetting(
             (): string => settings.value.rightClickAction,
