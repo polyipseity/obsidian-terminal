@@ -2524,7 +2524,9 @@ interface PendingComposition {
  * On every platform, the addon waits for xterm to send a pending IME commit,
  * then sends its own key output to the PTY in event order. When a mapping or
  * Option passthrough queues text, cancelling the keydown keeps the textarea
- * from adding its own character or line break to the commit.
+ * from adding its own character or line break to the commit. A mapped key that
+ * would move the textarea's caret is cancelled even when nothing is pending:
+ * xterm sends composed text from the end of the textarea.
  *
  * ConPTY terminals can activate Win32 input mode with `DECSET 9001`. The
  * mode handlers are registered on Windows and honoured only while the
@@ -2545,6 +2547,18 @@ interface PendingComposition {
  * Obsidian or a keymapping consumed sends neither.
  */
 export class CustomKeyEventHandlerAddon implements ITerminalAddon {
+  /** Keys whose default action moves the caret of xterm's textarea. */
+  static readonly #CARET_KEYS: ReadonlySet<string> = new Set([
+    "ArrowDown",
+    "ArrowLeft",
+    "ArrowRight",
+    "ArrowUp",
+    "End",
+    "Home",
+    "PageDown",
+    "PageUp",
+  ]);
+
   readonly #disposer = new Functions({ async: false, settled: true });
   #terminal: Terminal | null = null;
   #win32InputMode: Win32InputMode | null = null;
@@ -3019,7 +3033,7 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
         // has run Obsidian's hotkey for the key and kept the keydown from
         // xterm.js. This case keeps the key from the shell when it gets here
         // all the same: with interception off and no Obsidian hotkey on it.
-        break;
+        return false;
       case "scrollLines": {
         // actionArg is a number; scroll that many lines (negative = up).
         terminal.scrollLines(mapping.actionArg);
@@ -3066,6 +3080,12 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
         break;
       }
       // No default
+    }
+    // xterm.js does not cancel a key that is kept from it. It sends composed
+    // text from the end of the textarea's value as it was when the composition
+    // began, so an IME that composes before that end sends older text instead.
+    if (CustomKeyEventHandlerAddon.#CARET_KEYS.has(event.key)) {
+      event.preventDefault();
     }
     return false;
   }
