@@ -139,6 +139,29 @@ describe("scripts/build.mjs", () => {
     process.argv.splice(2, 1);
   });
 
+  it("injects the library's popout-safe timers into the build", async () => {
+    const project = await fs.mkdtemp(path.join(os.tmpdir(), "build-proj-"));
+    await setupProject(project);
+    process.chdir(project);
+
+    const context = vi
+      .fn<(options: BuildOptions) => unknown>()
+      .mockResolvedValue({ watch: vi.fn() });
+    vi.doMock("esbuild", () => ({
+      analyzeMetafile: vi.fn(),
+      formatMessages: vi.fn(),
+      context,
+    }));
+    process.argv[2] = "dev";
+
+    // Load the build only after esbuild is mocked and dev mode is set.
+    await import("../../scripts/build.mjs");
+
+    expect(context.mock.calls[0]?.[0].inject).toEqual([
+      "@polyipseity/obsidian-plugin-library/inject",
+    ]);
+  });
+
   it("configures esbuild to reject undefined imports", async () => {
     const project = await fs.mkdtemp(path.join(os.tmpdir(), "build-proj-"));
     await setupProject(project);
