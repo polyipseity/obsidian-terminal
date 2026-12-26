@@ -341,9 +341,10 @@
  * the system asks for reduced motion, they stand still, all three lit.
  * Under "animated" they are faint and light up in turn, as follows.
  *
- * Each dot swells and lights up in turn, from the left, and falls back
- * twice as slowly: a dot is in motion for two thirds of a turn and the next
- * starts a third of a turn later, so no more than two are ever in motion.
+ * Each dot swells and lights up in turn, from the left (from the right in
+ * a right-to-left interface), and falls back twice as slowly: a dot is in
+ * motion for two thirds of a turn and the next starts a third of a turn
+ * later, so no more than two are ever in motion.
  * Two boxes are enough for three dots: each lights one dot, and while it is
  * invisible it steps to the dot that is next but one. A box's round is
  * therefore two turns (7.68 s for a turn of 3.84 s), and the second box runs
@@ -385,6 +386,36 @@
     opacity: 0;
     pointer-events: none;
     animation: tts-dots 7.68s infinite;
+  }
+
+  /*
+   * Obsidian 1.15.1 (see
+   * https://docs.obsidian.md/Plugins/User+interface/Right-to-left) mirrors
+   * the drawing with `transform: scaleX(-1)` on `.mod-rtl svg.svg-icon`.
+   * None of the plugin's tab icons are exceptions. The boxes sit outside
+   * the drawing, so their margins swap sides and the mirrored keyframes
+   * reverse their travel.
+   *
+   * The mirrored drawing forms a stacking context that paints over `::before`,
+   * so both boxes are raised with `z-index: 1`, uncontained, and paint after the
+   * drawing. The raise also measured cheaper to draw than unraised boxes.
+   * If Obsidian's sticky close button ever slid over the icon, a lit dot would
+   * paint above it here and under it in a left-to-right interface. In Obsidian
+   * 1.15.1 the button stayed beside the icon in narrow root tabs, down to a
+   * 21 px tab, and the sidebars hide it.
+   */
+  .workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"][data-terminal-status="working"]:is(
+      .mod-rtl *
+    )
+    .workspace-tab-header-inner-icon::before,
+  .workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"][data-terminal-status="working"]:is(
+      .mod-rtl *
+    )
+    .workspace-tab-header-inner-icon::after {
+    margin-right: calc(19.339 * var(--tts-u));
+    margin-left: calc(1.339 * var(--tts-u));
+    animation-name: tts-dots-rtl;
+    z-index: 1;
   }
 
   .workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"][data-terminal-status="working"]
@@ -506,6 +537,67 @@
   }
 }
 
+@keyframes tts-dots-rtl {
+  0% {
+    opacity: 0;
+    transform: translateX(245.033%) scale(0.727);
+    animation-timing-function: ease-in-out;
+  }
+
+  11% {
+    opacity: 1;
+    transform: translateX(245.033%) scale(1);
+    animation-timing-function: ease-in-out;
+  }
+
+  33% {
+    opacity: 0;
+    transform: translateX(245.033%) scale(0.727);
+    animation-timing-function: step-end;
+  }
+
+  33.333% {
+    opacity: 0;
+    transform: translateX(0) scale(0.727);
+    animation-timing-function: ease-in-out;
+  }
+
+  44.333% {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+    animation-timing-function: ease-in-out;
+  }
+
+  66.333% {
+    opacity: 0;
+    transform: translateX(0) scale(0.727);
+    animation-timing-function: step-end;
+  }
+
+  66.667% {
+    opacity: 0;
+    transform: translateX(122.517%) scale(0.727);
+    animation-timing-function: ease-in-out;
+  }
+
+  77.667% {
+    opacity: 1;
+    transform: translateX(122.517%) scale(1);
+    animation-timing-function: ease-in-out;
+  }
+
+  99.667% {
+    opacity: 0;
+    transform: translateX(122.517%) scale(0.727);
+    animation-timing-function: step-end;
+  }
+
+  100% {
+    opacity: 0;
+    transform: translateX(245.033%) scale(0.727);
+  }
+}
+
 /* ---------- 7. A new mark, and a new title ---------- */
 
 /*
@@ -528,8 +620,11 @@
  * dot's radius 2.9, ring 1 and hairline 0.3 of `TAB_ICON_MARKS.dot`) around
  * its centre at (21, 3), to 2.2 times that, fading out: no larger, or the
  * strip of tabs would cut it (see below). It is the
- * container's `::after`, placed as the dots' boxes are (section 6), so it
- * goes to the compositor. Only for a state that asks for the user: the
+ * container's `::after`, placed as the dots' boxes are (section 6), with
+ * its horizontal margins swapped in a right-to-left interface. It comes
+ * after the drawing in the tree, so it paints above the mirrored drawing
+ * at `z-index: auto` and stays under the close button as it does in LTR.
+ * It goes to the compositor. Only for a state that asks for the user: the
  * dots' boxes, of working, never meet it.
  *
  * And a new title slides up into its place from below, fading in
@@ -583,6 +678,16 @@
     opacity: 0;
     pointer-events: none;
     animation: tts-ping 0.9s ease-out 0.15s;
+  }
+
+  .workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"]:is(
+      [data-terminal-status="done"],
+      [data-terminal-status="blocked"],
+      [data-terminal-status="error"]
+    )[data-terminal-pop]:is(.mod-rtl *)
+    .workspace-tab-header-inner-icon::after {
+    margin-right: calc(16.8 * var(--tts-u));
+    margin-left: calc(-1.2 * var(--tts-u));
   }
 
   .workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"][data-terminal-title-change]

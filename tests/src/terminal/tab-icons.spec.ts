@@ -282,6 +282,16 @@ interface Sheet {
   readonly registrations: readonly Registration[];
 }
 
+const WORKING_HEADER =
+    '.workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"][data-terminal-status="working"]',
+  RTL_WORKING_HEADER = `${WORKING_HEADER}:is(.mod-rtl *)`,
+  RTL_DOT_SELECTORS = ["before", "after"].map(
+    (pseudo) =>
+      `${RTL_WORKING_HEADER} .workspace-tab-header-inner-icon::${pseudo}`,
+  ),
+  RTL_RING_SELECTOR =
+    '.workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"]:is([data-terminal-status="done"], [data-terminal-status="blocked"], [data-terminal-status="error"])[data-terminal-pop]:is(.mod-rtl *) .workspace-tab-header-inner-icon::after';
+
 /** Splits at separators outside parentheses. */
 function splitTopLevel(text: string, separator: "," | " "): readonly string[] {
   const found: string[] = [];
@@ -601,6 +611,21 @@ const css = readFileSync(
     selectors: rule.selectors.map(readSelector),
   }));
 
+/** The rule with exactly this selector list. */
+function ruleWithSelectors(expected: readonly string[]): Rule {
+  const sorted = [...expected].sort();
+  return one(
+    sheet.rules.filter(
+      ({ selectors }) =>
+        selectors.length === sorted.length &&
+        [...selectors]
+          .sort()
+          .every((selector, index) => selector === sorted[index]),
+    ),
+    expected.join(", "),
+  );
+}
+
 /** Every simple selector of a selector, those inside `:is()` too. */
 function simplesOf({ compounds }: Complex): readonly Simple[] {
   return compounds
@@ -644,6 +669,8 @@ interface Scene {
   readonly stacked: boolean;
   readonly light: boolean;
   readonly active: boolean;
+  /** Obsidian's interface is right-to-left. */
+  readonly rtl: boolean;
   /** The user asked the system for less motion. */
   readonly still: boolean;
   /**
@@ -667,6 +694,7 @@ const PLAIN: Scene = {
   plainGreen: false,
   pointer: false,
   pop: null,
+  rtl: false,
   size: TAB_ICON_SIZE,
   split: "mod-root",
   stacked: false,
@@ -736,7 +764,7 @@ function view(over: Partial<Scene> = {}): View {
         ? null
         : box(scene.split, [group ?? header], pointed),
     body = box(
-      scene.light ? "theme-light" : "theme-dark",
+      `${scene.light ? "theme-light" : "theme-dark"}${scene.rtl ? " mod-rtl" : ""}`,
       [split ?? group ?? header],
       pointed,
     ),
@@ -798,6 +826,74 @@ function declared(
     }
   }
   return won?.value;
+}
+
+/** The animation name after the cascade, including names set by the shorthand. */
+function animationName(
+  on: View,
+  pseudo: NonNullable<Pseudo>,
+): string | undefined {
+  return declared(
+    on,
+    on.container,
+    (properties) => {
+      let name: string | undefined;
+      for (const [property, value] of properties) {
+        if (property === "animation") {
+          [name] = value.split(" ");
+        } else if (property === "animation-name") {
+          name = value;
+        }
+      }
+      return name;
+    },
+    pseudo,
+  );
+}
+
+const CSS_NUMBER = String.raw`[+-]?(?:\d*\.)?\d+(?:[eE][+-]?\d+)?`,
+  CSS_TIME = new RegExp(`^(?<amount>${CSS_NUMBER})(?<unit>[mM]?[sS])$`, "u"),
+  CSS_PERCENT = new RegExp(`^(?<amount>${CSS_NUMBER})%$`, "u");
+
+/** A CSS time in milliseconds. */
+function millis(time: string | undefined): number {
+  const parts = CSS_TIME.exec(time ?? "")?.groups;
+  if (!parts) {
+    throw new Error(`cannot read animation time ${JSON.stringify(time)}`);
+  }
+  const value =
+    Number(parts["amount"]) *
+    (parts["unit"]?.toLowerCase() === "ms" ? 1 : 1000);
+  return value === 0 ? 0 : value;
+}
+
+/** The animation duration or delay after the cascade, including shorthand resets. */
+function animationTime(
+  on: View,
+  pseudo: NonNullable<Pseudo>,
+  longhand: "animation-duration" | "animation-delay",
+): string | undefined {
+  // The shorthand's first time is the duration and its second is the delay.
+  const index = longhand === "animation-duration" ? 0 : 1;
+  return declared(
+    on,
+    on.container,
+    (properties) => {
+      let time: string | undefined;
+      for (const [property, value] of properties) {
+        if (property === "animation") {
+          const times = splitTopLevel(value, " ").filter((part) =>
+            CSS_TIME.test(part),
+          );
+          time = times[index] ?? "0s";
+        } else if (property === longhand) {
+          time = value;
+        }
+      }
+      return time;
+    },
+    pseudo,
+  );
 }
 
 /** The name of a declared property matching a pattern, if any. */
@@ -981,6 +1077,13 @@ function marginUnits(
   );
 }
 
+/** The horizontal centre of a moving box, in drawing units from the left. */
+function horizontalCentre(on: View, pseudo: NonNullable<Pseudo>): number {
+  const left = marginUnits(on, pseudo, 0)[3] ?? Number.NaN,
+    width = units(declared(on, on.container, "width", pseudo));
+  return left + width / 2;
+}
+
 /** What each status shows. */
 interface Shows {
   readonly mark: Mark;
@@ -1050,7 +1153,7 @@ const MOVING = view({ motion: "animated", status: "working" }),
     width: units(declared(MOVING, MOVING.container, "width", "before")),
   };
 
-/** One stop of the keyframes: when, how visible, how far left (in box widths) and how large. */
+/** One stop of the keyframes: when, how visible, horizontal shift in box widths and size. */
 interface Stop {
   readonly offset: number;
   readonly opacity: number;
@@ -1059,24 +1162,52 @@ interface Stop {
   readonly properties: readonly string[];
 }
 
+function keyframeOffset(selector: string): number {
+  const keyword = selector.toLowerCase();
+  if (keyword === "from") {
+    return 0;
+  }
+  if (keyword === "to") {
+    return 100;
+  }
+  const offset = Number(CSS_PERCENT.exec(selector)?.groups?.["amount"]);
+  if (!(offset >= 0 && offset <= 100)) {
+    throw new Error(
+      `cannot read keyframe selector ${JSON.stringify(selector)}`,
+    );
+  }
+  return offset === 0 ? 0 : offset;
+}
+
+function keyframeStops(frames: string): readonly {
+  readonly offset: number;
+  readonly properties: ReadonlyMap<string, string>;
+}[] {
+  return parse(frames)
+    .rules.flatMap(({ body, selectors }) => {
+      const properties = declarations(body);
+      return selectors.map((selector) => ({
+        offset: keyframeOffset(selector),
+        properties,
+      }));
+    })
+    .sort((left, right) => left.offset - right.offset);
+}
+
 function stops(frames: string): readonly Stop[] {
-  return Array.from(
-    frames.matchAll(/(?<offset>[\d.]+)%\s*\{(?<body>[^}]*)\}/gu),
-    (match) => {
-      const declares = declarations(match.groups?.["body"] ?? ""),
-        transform =
-          /^translateX\((?<shift>0|-?[\d.]+%)\) scale\((?<scale>[\d.]+)\)$/u.exec(
-            declares.get("transform") ?? "",
-          )?.groups;
-      return {
-        offset: Number(match.groups?.["offset"]),
-        opacity: Number(declares.get("opacity") ?? Number.NaN),
-        properties: [...declares.keys()],
-        scale: Number(transform?.["scale"]),
-        shift: Number.parseFloat(transform?.["shift"] ?? "") / 100,
-      };
-    },
-  );
+  return keyframeStops(frames).map(({ offset, properties }) => {
+    const transform =
+      /^translateX\((?<shift>0|-?[\d.]+%)\) scale\((?<scale>[\d.]+)\)$/u.exec(
+        properties.get("transform") ?? "",
+      )?.groups;
+    return {
+      offset,
+      opacity: Number(properties.get("opacity") ?? Number.NaN),
+      properties: [...properties.keys()],
+      scale: Number(transform?.["scale"]),
+      shift: Number.parseFloat(transform?.["shift"] ?? "") / 100,
+    };
+  });
 }
 
 describe("composeTabIcon", () => {
@@ -1972,6 +2103,15 @@ describe("tab-status.css", () => {
     }
   });
 
+  it("uses :is(.mod-rtl *) only on the tab headers for the two dot boxes and the ring", () => {
+    const selectors = sheet.rules
+      .flatMap((rule) => rule.selectors)
+      .filter((selector) => selector.includes(".mod-rtl"));
+    expect(selectors.sort()).toEqual(
+      [...RTL_DOT_SELECTORS, RTL_RING_SELECTOR].sort(),
+    );
+  });
+
   it("draws nothing for a preview: no stand-in for a tab header is named", () => {
     expect(css).not.toMatch(/tts-host|tts-pick/u);
   });
@@ -2127,6 +2267,7 @@ describe("tab-status.css", () => {
         "mod-primary-split",
         "mod-right-split",
         "mod-root",
+        "mod-rtl",
         "mod-secondary-split",
         "svg-icon",
         "theme-light",
@@ -2883,11 +3024,12 @@ describe("tab-status.css", () => {
       /** What only answers a change: it plays when something else changes, never by itself. */
       ANSWERS = /^transition(?:-.+)?$/u,
       frames = stops(sheet.keyframes.get("tts-dots") ?? ""),
+      rtlWorking = view({ motion: "animated", rtl: true, status: "working" }),
       { dots } = TAB_ICON_MARKS;
 
     /** What a selector asks of the header or its stand-in, as `name=value`. */
-    const askedOf = (selector: Complex): readonly string[] =>
-        (selector.compounds[0]?.simples ?? []).flatMap((simple) =>
+    const askedOf = (simples: readonly Simple[]): readonly string[] =>
+        simples.flatMap((simple) =>
           simple.kind === "attribute"
             ? [`${simple.name}=${String(simple.value)}`]
             : [],
@@ -2970,10 +3112,7 @@ describe("tab-status.css", () => {
               transform: declares.get("transform") ?? "",
             };
           },
-        ),
-      /** `0.42s` as milliseconds. */
-      millis = (time: string | undefined): number =>
-        Number.parseFloat(time ?? "") * 1000;
+        );
 
     it("moves five things only, each under Animated where motion is welcome: the dots' two boxes, the ring and the inside of a new mark, a new title, the light on the face", () => {
       expect(moving.length).toBeGreaterThan(0);
@@ -2981,8 +3120,8 @@ describe("tab-status.css", () => {
       for (const rule of moving) {
         expect(rule.at).toBe(MOTION);
         for (const selector of rule.selectors) {
-          const asked = askedOf(selector),
-            [, ...rest] = selector.compounds,
+          const [start, ...rest] = selector.compounds,
+            asked = askedOf(start?.simples ?? []),
             last = rest.at(-1)?.simples ?? [];
           expect(asked).toContain(`${TAB_STATUS_ATTRIBUTES.motion}=animated`);
           if (selector.pseudo !== null) {
@@ -3010,7 +3149,7 @@ describe("tab-status.css", () => {
             // The light on the face, on a tab: a transition of its opacity
             // and nothing else, so it fades only as the pointer comes or goes.
             kinds.add("lift");
-            expect(isTab(selector.compounds[0]?.simples ?? [])).toBe(true);
+            expect(isTab(start?.simples ?? [])).toBe(true);
             expect(rest).toHaveLength(1);
             expect(classesIn(last)).toEqual(["tts-skin-lift"]);
             expect([...rule.declarations.keys()]).toEqual(["transition"]);
@@ -3028,7 +3167,7 @@ describe("tab-status.css", () => {
             // A new title: Obsidian's title element of a tab.
             kinds.add("title");
             expect(asked).toContain(`${TAB_STATUS_ATTRIBUTES.title}=null`);
-            expect(isTab(selector.compounds[0]?.simples ?? [])).toBe(true);
+            expect(isTab(start?.simples ?? [])).toBe(true);
             expect(rest).toHaveLength(1);
             expect(classesIn(last)).toEqual([
               "workspace-tab-header-inner-title",
@@ -3315,15 +3454,15 @@ describe("tab-status.css", () => {
       }
     });
 
-    it("has four keyframes rules, and tts-dots changes only transform and opacity", () => {
-      expect([...sheet.keyframes.keys()].sort()).toEqual(
-        [
-          "tts-dots",
-          MARK_POP,
-          TAB_STATUS_KEYFRAMES.pop,
-          TAB_STATUS_KEYFRAMES.title,
-        ].sort(),
-      );
+    it("has five keyframes rules, and tts-dots changes only transform and opacity", () => {
+      const names = [
+        "tts-dots",
+        "tts-dots-rtl",
+        MARK_POP,
+        TAB_STATUS_KEYFRAMES.pop,
+        TAB_STATUS_KEYFRAMES.title,
+      ].sort();
+      expect([...sheet.keyframes.keys()].sort()).toEqual(names);
       expect(frames.length).toBeGreaterThan(2);
       for (const stop of frames) {
         // The easing to the next stop is not a change of the box.
@@ -3340,18 +3479,132 @@ describe("tab-status.css", () => {
       }
       // And the only animations there are, are these.
       const named = new Set(
-        READ.flatMap((rule) => {
-          const animation = rule.declarations.get("animation");
-          return animation === undefined ? [] : [animation.split(" ")[0]];
-        }),
+        READ.flatMap(({ declarations }) => [
+          declarations.get("animation")?.split(" ")[0],
+          declarations.get("animation-name"),
+        ]).filter((name) => name !== undefined),
       );
-      expect([...named].sort()).toEqual(
-        [
-          "tts-dots",
-          MARK_POP,
-          TAB_STATUS_KEYFRAMES.pop,
-          TAB_STATUS_KEYFRAMES.title,
-        ].sort(),
+      expect([...named].sort()).toEqual(names);
+    });
+
+    it("allows animation shorthand and longhand properties only in their designated rules", () => {
+      const animationRules = sheet.rules.flatMap(({ at, body, selectors }) => {
+          const properties = [...declarations(body).keys()].map((property) =>
+            property.toLowerCase().replace(/^-webkit-/u, ""),
+          );
+          return properties
+            .filter(
+              (property) =>
+                property === "animation" || property.startsWith("animation-"),
+            )
+            .map((property) => ({
+              at,
+              property,
+              selectors: new Set(selectors),
+            }));
+        }),
+        allowed = [
+          {
+            at: MOTION,
+            property: "animation",
+            selectors: new Set([
+              `${WORKING_HEADER} .workspace-tab-header-inner-icon::before`,
+              `${WORKING_HEADER} .workspace-tab-header-inner-icon::after`,
+            ]),
+          },
+          {
+            at: MOTION,
+            property: "animation",
+            selectors: new Set([
+              '.workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"][data-terminal-pop] :is(.tts-mk-dot, .tts-mk-eye) > .tts-mk-pop',
+            ]),
+          },
+          {
+            at: MOTION,
+            property: "animation",
+            selectors: new Set([
+              '.workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"]:is([data-terminal-status="done"], [data-terminal-status="blocked"], [data-terminal-status="error"])[data-terminal-pop] .workspace-tab-header-inner-icon::after',
+            ]),
+          },
+          {
+            at: MOTION,
+            property: "animation",
+            selectors: new Set([
+              '.workspace-tab-header[data-type="terminal:terminal"][data-terminal-motion="animated"][data-terminal-title-change] .workspace-tab-header-inner-title',
+            ]),
+          },
+          {
+            at: MOTION,
+            property: "animation-delay",
+            selectors: new Set([
+              `${WORKING_HEADER} .workspace-tab-header-inner-icon::after`,
+            ]),
+          },
+          {
+            at: MOTION,
+            property: "animation-name",
+            selectors: new Set(RTL_DOT_SELECTORS),
+          },
+        ];
+      expect(animationRules).toHaveLength(allowed.length);
+      expect(animationRules).toEqual(expect.arrayContaining(allowed));
+    });
+
+    it("reads signed and exponential CSS times with seconds or milliseconds", () => {
+      expect(millis("-384e-2s")).toBe(-3840);
+      expect(millis("-3840MS")).toBe(-3840);
+      expect(millis("+0.15S")).toBe(150);
+      expect(millis("150ms")).toBe(150);
+      expect(millis("-0s")).toBe(0);
+      for (const time of ["-3.84", "-3.84px", "1m", "", undefined]) {
+        expect(() => millis(time), JSON.stringify(time)).toThrow(
+          "cannot read animation time",
+        );
+      }
+    });
+
+    it("reads keyframe selector lists and sorts their offsets", () => {
+      const offsets = keyframeStops(
+        "tO, 4e1%, FROM { opacity: 0; } .5%, +11%, -0% { opacity: 1; }",
+      ).map(({ offset }) => offset);
+      expect(offsets).toEqual([0, 0, 0.5, 11, 40, 100]);
+    });
+
+    it("rejects malformed or out-of-range keyframe selectors", () => {
+      for (const selector of [
+        "11",
+        "11%,",
+        "-1%",
+        "100.1%",
+        "101%",
+        "11.%",
+        "",
+      ]) {
+        expect(
+          () => keyframeStops(`${selector} { opacity: 1; }`),
+          JSON.stringify(selector),
+        ).toThrow("cannot read keyframe selector");
+      }
+    });
+
+    it("mirrors every dot keyframe by reversing only its horizontal shift", () => {
+      const ltr = keyframeStops(sheet.keyframes.get("tts-dots") ?? ""),
+        rtl = keyframeStops(sheet.keyframes.get("tts-dots-rtl") ?? "");
+      expect(rtl).toEqual(
+        ltr.map(({ offset, properties }) => ({
+          offset,
+          properties: new Map(
+            [...properties].map(([property, value]) => [
+              property,
+              property === "transform"
+                ? value.replace(
+                    /translateX\(-(?<shift>[\d.]+)%\)/gu,
+                    "translateX($<shift>%)",
+                  )
+                : value,
+            ]),
+          ),
+        })),
       );
     });
 
@@ -3404,12 +3657,49 @@ describe("tab-status.css", () => {
     });
 
     it.each([
-      ["first dot box", MOVING, "before"],
-      ["second dot box", MOVING, "after"],
-      ["ring", ringing("done"), "after"],
-    ] satisfies readonly (readonly [string, View, Pseudo])[])(
+      [
+        "working dots",
+        RTL_DOT_SELECTORS,
+        MOVING,
+        "before",
+        { "animation-name": "tts-dots-rtl", "z-index": "1" },
+      ],
+      ["new-mark ring", [RTL_RING_SELECTOR], ringing("done"), "after", {}],
+    ] satisfies readonly (readonly [
+      string,
+      readonly string[],
+      View,
+      Pseudo,
+      Readonly<Record<string, string>>,
+    ])[])(
+      "mirrors the %s only in a right-to-left interface where motion is welcome",
+      (_label, selectors, on, pseudo, extra) => {
+        const rule = ruleWithSelectors(selectors),
+          [, right, , left] = physicalSides(on, "margin", pseudo);
+        expect(rule.at).toBe(MOTION);
+        expect(Object.fromEntries(declarations(rule.body))).toEqual({
+          "margin-right": left,
+          "margin-left": right,
+          ...extra,
+        });
+      },
+    );
+
+    it.each([
+      ["first dot box", MOVING, "before", null],
+      ["second dot box", MOVING, "after", null],
+      ["ring", ringing("done"), "after", null],
+      ["right-to-left first dot box", rtlWorking, "before", MOVING],
+      ["right-to-left second dot box", rtlWorking, "after", MOVING],
+      [
+        "right-to-left ring",
+        ringing("done", { rtl: true }),
+        "after",
+        ringing("done"),
+      ],
+    ] satisfies readonly (readonly [string, View, Pseudo, View | null])[])(
       "fills the 24-unit drawing with the %s margin box",
-      (_label, on, pseudo) => {
+      (_label, on, pseudo, ltr) => {
         // Lower by one unit so the vertical margins must cancel it out.
         const of = (property: string): string | undefined =>
             declared(on, on.container, property, pseudo),
@@ -3421,8 +3711,141 @@ describe("tab-status.css", () => {
           ] = marginUnits(on, pseudo, 1);
         expect(left + units(of("width")) + right).toBeCloseTo(24, 6);
         expect(top + units(of("height")) + bottom).toBeCloseTo(24, 6);
+        if (ltr !== null) {
+          expect(left).not.toBe(marginUnits(ltr, pseudo, 1)[3]);
+        }
       },
     );
+
+    const dotBoxes: readonly NonNullable<Pseudo>[] = ["before", "after"],
+      directedDotScenes = TAB_CONTEXTS.flatMap((context) =>
+        [false, true].map((rtl) => ({
+          label: `${rtl ? "RTL" : "LTR"} ${JSON.stringify(context)}`,
+          on: view({ ...context, motion: "animated", rtl, status: "working" }),
+          rtl,
+        })),
+      ),
+      directedDotBoxes = directedDotScenes.flatMap(({ label, on, rtl }) =>
+        dotBoxes.map((pseudo) => ({
+          label: `${label} ::${pseudo}`,
+          on,
+          pseudo,
+          rtl,
+        })),
+      );
+
+    it("uses the matching dot animation in each direction and tab context", () => {
+      for (const { label, on, pseudo, rtl } of directedDotBoxes) {
+        expect(animationName(on, pseudo), label).toBe(
+          rtl ? "tts-dots-rtl" : "tts-dots",
+        );
+      }
+    });
+
+    it("raises both dot boxes only in right-to-left tabs in every tab context", () => {
+      for (const { label, on, pseudo, rtl } of directedDotBoxes) {
+        expect(declared(on, on.container, "z-index", pseudo), label).toBe(
+          rtl ? "1" : undefined,
+        );
+      }
+    });
+
+    it("leaves the ring at its default stacking level in either direction and every tab context", () => {
+      for (const status of POP_STATUSES) {
+        for (const context of TAB_CONTEXTS) {
+          for (const rtl of [false, true]) {
+            const on = ringing(status, { ...context, rtl }),
+              label = JSON.stringify({ status, ...context, rtl });
+            expect(
+              declared(on, on.container, "z-index", "after"),
+              label,
+            ).toBeUndefined();
+          }
+        }
+      }
+    });
+
+    it("puts all three lit positions over their matching dots in either direction", () => {
+      const drawingWidth = 24,
+        lastDot = place(subject(markOf(MOVING, "dots"))).x,
+        // One box visits the first, third and second dot in that order.
+        pitchesFromLast = [2, 0, 1];
+      for (const { on, rtl } of [
+        { on: MOVING, rtl: false },
+        { on: rtlWorking, rtl: true },
+      ]) {
+        for (const pseudo of dotBoxes) {
+          const name = animationName(on, pseudo) ?? "",
+            lit = stops(sheet.keyframes.get(name) ?? "").filter(
+              (stop) => stop.opacity === 1,
+            );
+          expect(lit).toHaveLength(pitchesFromLast.length);
+          for (const [index, pitch] of pitchesFromLast.entries()) {
+            const dot = lastDot - pitch * dots.pitch,
+              centre =
+                horizontalCentre(on, pseudo) +
+                (lit[index]?.shift ?? Number.NaN) * LIT.width;
+            expect(
+              centre,
+              `${name} ::${pseudo} at lit stop ${String(index + 1)}`,
+            ).toBeCloseTo(rtl ? drawingWidth - dot : dot, 4);
+          }
+        }
+      }
+    });
+
+    it("centres both dot boxes at 3 units in every right-to-left tab context", () => {
+      for (const context of TAB_CONTEXTS) {
+        const on = view({
+          ...context,
+          motion: "animated",
+          rtl: true,
+          status: "working",
+        });
+        for (const pseudo of dotBoxes) {
+          expect(
+            horizontalCentre(on, pseudo),
+            `${JSON.stringify(context)} ::${pseudo}`,
+          ).toBeCloseTo(3, 6);
+        }
+      }
+    });
+
+    it("centres the ring at 3 units for every new mark in right-to-left tabs", () => {
+      for (const status of POP_STATUSES) {
+        for (const context of TAB_CONTEXTS) {
+          const on = ringing(status, { ...context, rtl: true });
+          expect(
+            horizontalCentre(on, "after"),
+            JSON.stringify({ status, ...context }),
+          ).toBeCloseTo(3, 6);
+        }
+      }
+    });
+
+    it("centres the moving boxes at 21 units in every left-to-right tab context", () => {
+      for (const context of TAB_CONTEXTS) {
+        const on = view({
+          ...context,
+          motion: "animated",
+          rtl: false,
+          status: "working",
+        });
+        for (const pseudo of dotBoxes) {
+          expect(
+            horizontalCentre(on, pseudo),
+            `${JSON.stringify(context)} ::${pseudo}`,
+          ).toBeCloseTo(21, 6);
+        }
+        for (const status of POP_STATUSES) {
+          const ring = ringing(status, { ...context, rtl: false });
+          expect(
+            horizontalCentre(ring, "after"),
+            JSON.stringify({ status, ...context }),
+          ).toBeCloseTo(21, 6);
+        }
+      }
+    });
 
     it("takes the moving boxes out of the tab's rounded clip", () => {
       const found = READ.filter(
@@ -3706,17 +4129,12 @@ describe("tab-status.css", () => {
         declared(MOVING, MOVING.container, "animation", pseudo);
       expect(round("before")).toBe("tts-dots 7.68s infinite");
       expect(round("after")).toBe(round("before"));
+      expect(millis(animationTime(MOVING, "before", "animation-delay"))).toBe(
+        0,
+      );
       expect(
-        declared(MOVING, MOVING.container, "animation-delay", "before"),
-      ).toBeUndefined();
-      expect(
-        Number.parseFloat(
-          declared(MOVING, MOVING.container, "animation-delay", "after") ?? "",
-        ),
-      ).toBeCloseTo(-7.68 / 2, 6);
-      expect(
-        declared(MOVING, MOVING.container, "animation-delay", "after"),
-      ).toMatch(/^-[\d.]+s$/u);
+        millis(animationTime(MOVING, "after", "animation-delay")),
+      ).toBeCloseTo(-3840, 6);
     });
 
     it("steps a box one and two pitches to the left, and rests it at the size of a dot at rest", () => {
@@ -3779,42 +4197,45 @@ describe("tab-status.css", () => {
       });
     });
 
-    it("lights the three dots in turn from the left, evenly, with the two boxes together", () => {
-      const round = Number.parseFloat(
-          (
-            declared(MOVING, MOVING.container, "animation", "before") ?? ""
-          ).split(" ")[1] ?? "",
-        ),
-        behind =
-          -Number.parseFloat(
-            declared(MOVING, MOVING.container, "animation-delay", "after") ??
-              "",
-          ) / round,
-        lit = frames.filter((stop) => stop.opacity === 1),
-        // When each dot is fully lit, as a part of a round: by the first box, and by the second.
-        turns = [0, behind]
-          .flatMap((ahead) =>
-            lit.map((stop) => ({
-              at: (((stop.offset / 100 - ahead) % 1) + 1) % 1,
-              shift: stop.shift,
-            })),
-          )
-          .sort((left, right) => left.at - right.at),
-        places = [...new Set(lit.map((stop) => stop.shift))].sort(
-          (left, right) => left - right,
-        );
-      expect(turns).toHaveLength(6);
-      turns.forEach((turn, index) => {
-        const next = turns[(index + 1) % turns.length];
-        // A sixth of a round apart: 1.28 s from one dot to the next.
-        expect(
-          ((((next?.at ?? Number.NaN) - turn.at) % 1) + 1) % 1,
-        ).toBeCloseTo(1 / 6, 2);
-        // The dot to the right is next, and after the last the first.
-        expect(next?.shift).toBe(
-          places[(places.indexOf(turn.shift) + 1) % places.length],
-        );
-      });
+    it("interleaves six evenly spaced dot peaks per round in reading order in either direction", () => {
+      const drawingWidth = 24,
+        lastDot = place(subject(markOf(MOVING, "dots"))).x,
+        pitchesFromLast = [2, 1, 0, 2, 1, 0];
+      for (const { label, on, rtl } of directedDotScenes) {
+        const peaks = dotBoxes
+          .flatMap((pseudo) => {
+            const duration = millis(
+              animationTime(on, pseudo, "animation-duration"),
+            );
+            expect(duration, `${label} ::${pseudo}`).toBe(7680);
+            const name = animationName(on, pseudo) ?? "",
+              delay =
+                millis(animationTime(on, pseudo, "animation-delay")) / duration,
+              centre = horizontalCentre(on, pseudo),
+              width = units(declared(on, on.container, "width", pseudo));
+            return stops(sheet.keyframes.get(name) ?? "")
+              .filter((stop) => stop.opacity === 1)
+              .map((stop) => ({
+                at: (((stop.offset / 100 + delay) % 1) + 1) % 1,
+                centre: centre + stop.shift * width,
+              }));
+          })
+          .sort((left, right) => left.at - right.at);
+        expect(peaks, label).toHaveLength(pitchesFromLast.length);
+        for (const [index, pitch] of pitchesFromLast.entries()) {
+          const peak = peaks[index],
+            next = peaks[(index + 1) % peaks.length],
+            dot = lastDot - pitch * dots.pitch,
+            gap = (next?.at ?? Number.NaN) - (peak?.at ?? Number.NaN),
+            at = `${label} peak ${String(index + 1)}`;
+          expect(peak?.centre, at).toBeCloseTo(
+            rtl ? drawingWidth - dot : dot,
+            4,
+          );
+          // A sixth of a round apart, including the step to the next round.
+          expect(((gap % 1) + 1) % 1, at).toBeCloseTo(1 / 6, 2);
+        }
+      }
     });
 
     it("leaves the three dots under the boxes faint", () => {
