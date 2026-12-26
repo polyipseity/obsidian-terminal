@@ -801,32 +801,74 @@ export namespace Settings {
      * @param id the id it is stored under, if known
      * @param current the platform of this device
      * @returns what the executable reset restores: the executable of the
-     *   preset the profile belongs to, for the platform it targets, else the
-     *   type default
+     *   preset the profile belongs to, for the platform it targets, else that
+     *   of the default profile of its type for that platform
      */
     export function defaultExecutable(
       profile: External | Integrated,
       id: string | null,
       current: Platform.All,
     ): string {
-      const key = presetOf(profile, id);
+      const target = targetPlatform(profile.platforms, current),
+        key = presetOf(profile, id);
       if (key === null) {
-        return DEFAULTS[profile.type].executable;
+        return platformDefaultExecutable(profile.type, target);
       }
       // Of the profile's type (presetOf checks it), so it has an executable.
       const preset: Profile = PROFILE_PRESETS[key];
       if (preset.type !== "external" && preset.type !== "integrated") {
-        return DEFAULTS[profile.type].executable;
+        return platformDefaultExecutable(profile.type, target);
       }
-      const { platforms } = profile,
-        win = platforms.win32 === true,
-        unix = platforms.darwin === true || platforms.linux === true,
-        // A profile for both or for neither follows this device.
-        windows = win === unix ? current === "win32" : win;
       return (
-        (windows ? PROFILE_PRESET_WIN32_EXECUTABLES[key] : void 0) ??
+        (target === "win32" ? PROFILE_PRESET_WIN32_EXECUTABLES[key] : void 0) ??
         preset.executable
       );
+    }
+    /**
+     * @param platforms the platforms a profile targets
+     * @param current the platform of this device
+     * @returns the platform the profile's executable is for
+     */
+    function targetPlatform(
+      platforms: Platforms<Pseudoterminal.SupportedPlatforms[number]>,
+      current: Platform.All,
+    ): Pseudoterminal.SupportedPlatforms[number] {
+      const win = platforms.win32 === true,
+        darwin = platforms.darwin === true,
+        linux = platforms.linux === true;
+      // A profile for both or for neither follows this device.
+      if (win === (darwin || linux) ? current === "win32" : win) {
+        return "win32";
+      }
+      if (darwin !== linux) {
+        return darwin ? "darwin" : "linux";
+      }
+      // A device that is neither gets Linux: its defaults, sh and xterm, come
+      // from presets made for macOS too.
+      return current === "darwin" ? "darwin" : "linux";
+    }
+    /**
+     * @param type a type that runs a program
+     * @param platform a platform
+     * @returns the executable of the default profile of `type` for `platform`
+     */
+    function platformDefaultExecutable(
+      type: "external" | "integrated",
+      platform: Pseudoterminal.SupportedPlatforms[number],
+    ): string {
+      const defaults =
+        type === "external"
+          ? {
+              darwin: PROFILE_PRESETS.darwinExternalDefault,
+              linux: PROFILE_PRESETS.linuxExternalDefault,
+              win32: PROFILE_PRESETS.win32ExternalDefault,
+            }
+          : {
+              darwin: PROFILE_PRESETS.darwinIntegratedDefault,
+              linux: PROFILE_PRESETS.linuxIntegratedDefault,
+              win32: PROFILE_PRESETS.win32IntegratedDefault,
+            };
+      return defaults[platform].executable;
     }
     /**
      * @param profiles the profiles, in their stored order

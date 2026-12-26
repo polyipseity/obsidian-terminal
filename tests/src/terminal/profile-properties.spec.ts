@@ -7,6 +7,7 @@
  * - `win32SpawnPythonExecutable` splitting the host and resizer interpreters
  * - the once-per-session ConPTY fallback notice and its reset helper
  * - `prewarmConPtyProfile` gating the spare on the Python check
+ * - refusing an empty or blank executable before anything spawns
  */
 import { createInstance } from "i18next";
 import { Storage } from "happy-dom";
@@ -37,19 +38,19 @@ import {
 import { tick } from "../../support/helpers.js";
 import type { ShellPseudoterminalArguments } from "../../../src/terminal/pseudoterminal.js";
 
-const {
-  checkWindowsPythonMock,
-  checkWindowsResizerPackagesMock,
-  notice2Spy,
-  platform,
-} = vi.hoisted(() => ({
-  platform: { windows: false },
-  checkWindowsResizerPackagesMock:
-    vi.fn<(pythonExecutable: string) => Promise<boolean>>(),
-  checkWindowsPythonMock: vi.fn<typeof checkWindowsPython>(),
-  notice2Spy:
-    vi.fn<(message: () => string, timeout: number, context: unknown) => void>(),
-}));
+const platform = vi.hoisted(
+  (): { windows: boolean; current?: "linux" | "win32" } => ({ windows: false }),
+);
+const { checkWindowsPythonMock, checkWindowsResizerPackagesMock, notice2Spy } =
+  vi.hoisted(() => ({
+    checkWindowsResizerPackagesMock:
+      vi.fn<(pythonExecutable: string) => Promise<boolean>>(),
+    checkWindowsPythonMock: vi.fn<typeof checkWindowsPython>(),
+    notice2Spy:
+      vi.fn<
+        (message: () => string, timeout: number, context: unknown) => void
+      >(),
+  }));
 
 vi.mock("@polyipseity/obsidian-plugin-library", async (importOriginal) => {
   const actual =
@@ -61,7 +62,10 @@ vi.mock("@polyipseity/obsidian-plugin-library", async (importOriginal) => {
     Platform: {
       ...actual.Platform,
       get CURRENT() {
-        return platform.windows ? "win32" : actual.Platform.CURRENT;
+        return (
+          platform.current ??
+          (platform.windows ? "win32" : actual.Platform.CURRENT)
+        );
       },
     },
     notice2: notice2Spy,
@@ -761,7 +765,10 @@ describe("openProfile with saved Windows backend choices", () => {
       await openProfile(ctx, Settings.Profile.DEFAULTS.developerConsole)
     )?.kill();
     await consolePty.kill();
-    await openProfile(ctx, Settings.Profile.DEFAULTS.external);
+    await openProfile(ctx, {
+      ...Settings.Profile.DEFAULTS.external,
+      executable: "xterm",
+    });
     expect(spawnExternalTerminalEmulator).toHaveBeenCalledTimes(1);
     Object.assign(ctx.settings, {
       value: { ...ctx.settings.value, profiles: {} },
@@ -1141,6 +1148,135 @@ describe("openProfile with saved Windows backend choices", () => {
   );
 });
 
+describe("openProfile with an empty executable", () => {
+  const constructed = vi.fn<(args: ShellPseudoterminalArguments) => void>(),
+    originalPty = Object.getOwnPropertyDescriptor(
+      Pseudoterminal,
+      "PLATFORM_PSEUDOTERMINAL",
+    );
+
+  // Records the arguments a spawn would get, without starting a process.
+  class RecordingPseudoterminal extends TextPseudoterminal {
+    public readonly shell = Promise.resolve(void 0);
+
+    public constructor(
+      _context: TerminalPlugin,
+      args: ShellPseudoterminalArguments,
+    ) {
+      super();
+      constructed(args);
+    }
+  }
+
+  async function englishContext(): Promise<TerminalPlugin> {
+    const ctx = context(),
+      i18n = createInstance();
+    await i18n.init({ lng: "en", resources: { en: { translation: en } } });
+    Object.assign(ctx.language, { value: i18n });
+    return ctx;
+  }
+
+  beforeEach(() => {
+    platform.current = "linux";
+    Object.defineProperty(Pseudoterminal, "PLATFORM_PSEUDOTERMINAL", {
+      configurable: true,
+      value: RecordingPseudoterminal,
+    });
+    checkWindowsPythonMock.mockResolvedValue(diagnosis());
+    checkWindowsResizerPackagesMock.mockResolvedValue(true);
+  });
+
+  afterEach(() => {
+    if (originalPty) {
+      Object.defineProperty(
+        Pseudoterminal,
+        "PLATFORM_PSEUDOTERMINAL",
+        originalPty,
+      );
+    }
+    delete platform.current;
+    constructed.mockClear();
+    vi.mocked(spawnExternalTerminalEmulator).mockClear();
+    checkWindowsPythonMock.mockReset();
+    checkWindowsResizerPackagesMock.mockReset();
+    notice2Spy.mockClear();
+    vi.restoreAllMocks();
+  });
+
+  const NAMED =
+      "The profile 'My shell' has no executable. Set an executable in the profile settings, then reopen the terminal.",
+    UNNAMED =
+      "This profile has no executable. Set an executable in the profile settings, then reopen the terminal.";
+
+  it.each(
+    [false, true].flatMap((windows) =>
+      (["conpty", "legacy"] as const).flatMap((win32Backend) =>
+        ["", " ", "\t \n"].flatMap((executable) =>
+          [
+            { name: "My shell", message: NAMED },
+            { name: "", message: UNNAMED },
+          ].map((named) => ({ windows, win32Backend, executable, ...named })),
+        ),
+      ),
+    ),
+  )(
+    "refuses $executable (Windows: $windows, $win32Backend, name: $name) before any spawn or Python check",
+    async ({ windows, win32Backend, executable, name, message }) => {
+      platform.current = windows ? "win32" : "linux";
+      const ctx = await englishContext();
+      await expect(
+        openProfile(ctx, integratedProfile({ executable, name, win32Backend })),
+      ).rejects.toThrow(message);
+      expect(constructed).not.toHaveBeenCalled();
+      expect(checkWindowsPythonMock).not.toHaveBeenCalled();
+      expect(checkWindowsResizerPackagesMock).not.toHaveBeenCalled();
+      expect(notice2Spy).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { name: "My shell", message: NAMED },
+    { name: "", message: UNNAMED },
+  ])(
+    "refuses an external profile without an executable (name: $name)",
+    async ({ name, message }) => {
+      const ctx = await englishContext();
+      await expect(
+        openProfile(ctx, {
+          ...PROFILE_PRESETS.xtermExternal,
+          executable: "  ",
+          name,
+        }),
+      ).rejects.toThrow(message);
+      expect(spawnExternalTerminalEmulator).not.toHaveBeenCalled();
+    },
+  );
+
+  it("still opens a profile with an executable", async () => {
+    const ctx = Object.assign(await englishContext(), {
+      localSettings: { value: { hasUsedIntegratedTerminal: true } },
+    });
+    await (
+      await openProfile(
+        ctx,
+        integratedProfile({ executable: "/bin/sh", name: "My shell" }),
+      )
+    )?.kill();
+    expect(constructed).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ executable: "/bin/sh" }),
+    );
+    await openProfile(ctx, {
+      ...PROFILE_PRESETS.xtermExternal,
+      name: "My shell",
+    });
+    expect(spawnExternalTerminalEmulator).toHaveBeenCalledExactlyOnceWith(
+      "xterm",
+      [],
+      expect.anything(),
+    );
+  });
+});
+
 describe("win32SpawnPythonExecutable", () => {
   const venv = diagnosis({
     executable: "C:\\venv\\Scripts\\python.exe",
@@ -1418,6 +1554,19 @@ describe("prewarmConPtyProfile on Windows", () => {
     expect(ensureSpare).toHaveBeenCalledTimes(1);
     expect(ensureSpare?.mock.calls[0]?.[0]).toBe("C:\\Python312\\python.exe");
   });
+
+  it.each(["", "  "])(
+    "skips the Python check and spare for blank executable %j",
+    async (executable) => {
+      checkWindowsPythonMock.mockResolvedValue(diagnosis());
+      await prewarmOnWindows(
+        context(),
+        integratedProfile({ executable, pythonExecutable: "" }),
+      );
+      expect(checkWindowsPythonMock).not.toHaveBeenCalled();
+      expect(ensureSpare).not.toHaveBeenCalled();
+    },
+  );
 
   it.each<readonly [boolean, string | null]>([
     [false, null],

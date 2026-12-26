@@ -16,6 +16,7 @@ import {
   withPythonSpare,
 } from "../../fixtures/python-settings-ui.js";
 import { bezelIconId, tileIconId } from "../../../src/icons.js";
+import { WINDOWS_CMD_PATH } from "../../../src/magic.js";
 import { LocalSettings, Settings } from "../../../src/settings-data.js";
 import { TerminalSettingsManager } from "../../../src/settings-manager.js";
 import { loadTerminal } from "../../../src/terminal/load.js";
@@ -2090,7 +2091,10 @@ describe("layout-ready automatic Python work", () => {
       ) => unknown;
     } = {},
   ): Promise<Awaited<ReturnType<typeof pythonSettingsContext>>> {
-    const profile = Settings.Profile.DEFAULTS.integrated,
+    const profile = {
+        ...Settings.Profile.DEFAULTS.integrated,
+        executable: WINDOWS_CMD_PATH,
+      },
       context = await terminalContext({
         pythonExecutable,
         defaultProfile: "overridden",
@@ -2416,6 +2420,21 @@ describe("layout-ready automatic Python work", () => {
       expect(ensureSpare).not.toHaveBeenCalled();
     },
   );
+
+  it("prewarms the next profile when the default executable is blank", async () => {
+    await layout("python", false, {
+      beforeBoot: async (context) => {
+        await context.settings.mutate((settings) => {
+          const profile = settings.profiles.overridden;
+          if (profile?.type !== "integrated")
+            throw new Error("Missing integrated profile");
+          profile.executable = "   ";
+          profile.pythonExecutable = "";
+        });
+      },
+    });
+    expect(ensureSpare).toHaveBeenCalledOnce();
+  });
 
   it("does not prewarm when every profile overrides Python", async () => {
     await layout("python", true);
