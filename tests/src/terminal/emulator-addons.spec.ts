@@ -3175,6 +3175,40 @@ describe("IME composition ordering on Linux and macOS", () => {
     },
   );
 
+  it.each(["darwin", "linux", "win32"])(
+    "sends only 안 composed after a copy by right-click, then Home on %s",
+    (platform) => {
+      openTerminal(platform);
+      terminal.write("copied");
+      vi.runAllTimers();
+      terminal.select(0, 0, "copied".length);
+      // xterm puts the selected text into the textarea and selects it there,
+      // so that the browser's own menu could copy it.
+      terminal.element?.dispatchEvent(
+        new MouseEvent("contextmenu", { bubbles: true, button: 2 }),
+      );
+      expect(
+        textarea.value.slice(textarea.selectionStart, textarea.selectionEnd),
+      ).toBe("copied");
+
+      key("keydown", { key: "Home", keyCode: 36 });
+
+      // The IME replaces what is still selected.
+      const { selectionEnd, selectionStart, value } = textarea;
+      composition("compositionstart");
+      composition("compositionupdate", "안");
+      edit(`${value.slice(0, selectionStart)}안${value.slice(selectionEnd)}`, {
+        data: "안",
+        inputType: "insertCompositionText",
+        isComposing: true,
+      });
+      composition("compositionend", "안");
+      vi.runAllTimers();
+
+      expect(sent.mock.calls.flat()).toEqual(["안"]);
+    },
+  );
+
   it("leaves the caret where it is in screen reader mode", () => {
     openTerminal("darwin");
     terminal.options.screenReaderMode = true;
