@@ -2102,6 +2102,217 @@ describe("src/terminal/view.ts", () => {
     });
   });
 
+  describe("saving terminal history in the layout", () => {
+    const serial = { columns: 80, rows: 24, data: "scrollback", scrollLine: 3 };
+
+    function setup() {
+      const { context, workspace } = makeTerminalContext({ tabStatus: "none" }),
+        { view } = makeTerminalLeaf(context),
+        type = TerminalView.type.namespaced(context),
+        requestSaveLayout = vi.fn(),
+        serialize = vi.fn(() => serial),
+        stylesReady = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+      vi.spyOn(library, "awaitCSS").mockImplementation(async (element) => {
+        Object.assign(element, { onWindowMigrated: vi.fn() });
+        await stylesReady();
+      });
+      Object.assign(workspace, { requestSaveLayout });
+      vi.spyOn(library, "updateView").mockImplementation(vi.fn());
+      vi.spyOn(library, "notice2").mockImplementation(vi.fn());
+      vi.spyOn(library, "onResize").mockImplementation(vi.fn());
+      vi.spyOn(TerminalView, "EMULATOR").mockImplementation(
+        function (_element, _factory, _state, options, addons) {
+          // Exercise real xterm events without opening a shell or rendering.
+          const terminal = new Terminal(options);
+          terminal.loadAddon(new Unicode11Addon());
+          Object.assign(this, {
+            addons,
+            close: vi.fn(async () => {
+              terminal.dispose();
+            }),
+            pseudoterminal: new Promise<never>(() => {}),
+            resize: vi.fn(async () => {
+              terminal.resize(terminal.cols + 1, terminal.rows);
+            }),
+            serialize,
+            terminal,
+          });
+        },
+      );
+      return {
+        requestSaveLayout,
+        serialize,
+        stylesReady,
+        view,
+        setProfile: (
+          profile: Settings.Profile,
+          incomingSerial: TerminalView.State["serial"] = null,
+        ) =>
+          view.setState(
+            {
+              [type]: {
+                ...TerminalView.State.DEFAULT,
+                profile,
+                serial: incomingSerial,
+              },
+            },
+            { history: false },
+          ),
+        // A layout save reads the enumerable serial getter through JSON.
+        savedState: (): unknown =>
+          readStateCollaboratively(
+            type,
+            JSON.parse(JSON.stringify(view.getState())),
+          ),
+      };
+    }
+
+    async function checkEvents(
+      terminal: Terminal,
+      requestSaveLayout: ReturnType<typeof vi.fn>,
+      restoreHistory: boolean,
+    ): Promise<void> {
+      requestSaveLayout.mockClear();
+      await new Promise<void>((resolve) => {
+        terminal.write("output", resolve);
+      });
+      expect(requestSaveLayout).toHaveBeenCalledTimes(restoreHistory ? 1 : 0);
+      terminal.resize(terminal.cols + 1, terminal.rows);
+      expect(requestSaveLayout).toHaveBeenCalledTimes(restoreHistory ? 2 : 0);
+    }
+
+    it.each([false, true])(
+      "applies restoreHistory=%s while replacing the emulator",
+      async (restoreHistory) => {
+        const {
+            requestSaveLayout,
+            savedState,
+            serialize,
+            setProfile,
+            stylesReady,
+            view,
+          } = setup(),
+          profile = { ...Settings.Profile.DEFAULTS.integrated, restoreHistory };
+        await setProfile({ ...profile, restoreHistory: !restoreHistory });
+        await tick();
+        const first = view["emulator"];
+        expect.assert(first);
+        expect(savedState()).toMatchObject({
+          serial: restoreHistory ? null : serial,
+        });
+        expect(serialize).toHaveBeenCalledTimes(restoreHistory ? 0 : 1);
+        await checkEvents(first.terminal, requestSaveLayout, !restoreHistory);
+
+        const styles = deferred();
+        stylesReady.mockReturnValueOnce(styles.promise);
+        await setProfile(profile);
+        expect(view["emulator"]).toBe(first);
+        await checkEvents(first.terminal, requestSaveLayout, restoreHistory);
+        styles.resolve(undefined);
+        await tick();
+
+        const second = view["emulator"];
+        expect.assert(second && second !== first);
+        serialize.mockClear();
+        expect(savedState()).toMatchObject({
+          serial: restoreHistory ? serial : null,
+        });
+        expect(serialize).toHaveBeenCalledTimes(restoreHistory ? 1 : 0);
+        await checkEvents(second.terminal, requestSaveLayout, restoreHistory);
+        view["emulator"] = null;
+        expect(savedState()).toMatchObject({
+          serial: restoreHistory ? serial : null,
+        });
+        expect(serialize).toHaveBeenCalledTimes(restoreHistory ? 1 : 0);
+      },
+    );
+
+    it("skips serialization and layout saves for an invalid profile", async () => {
+      const { requestSaveLayout, savedState, serialize, setProfile, view } =
+        setup();
+      await setProfile({
+        ...Settings.Profile.DEFAULTS.invalid,
+        restoreHistory: true,
+      });
+      await tick();
+      const emulator = view["emulator"];
+      expect.assert(emulator);
+      expect(savedState()).toMatchObject({ serial: null });
+      expect(serialize).not.toHaveBeenCalled();
+      await checkEvents(emulator.terminal, requestSaveLayout, false);
+      view["emulator"] = null;
+    });
+
+    it.each([true, false])(
+      "requests a layout save on the first fit only when history is on (restoreHistory=%s)",
+      async (restoreHistory) => {
+        const { requestSaveLayout, setProfile, view } = setup(),
+          resize = vi.spyOn(Terminal.prototype, "resize");
+        await setProfile({
+          ...Settings.Profile.DEFAULTS.integrated,
+          restoreHistory,
+        });
+        await tick();
+        expect(resize).toHaveBeenCalledOnce();
+        expect(requestSaveLayout).toHaveBeenCalledTimes(restoreHistory ? 1 : 0);
+        view["emulator"] = null;
+      },
+    );
+
+    it("ignores writes from the replaced emulator while its close is pending", async () => {
+      const { requestSaveLayout, setProfile, view } = setup(),
+        profile = {
+          ...Settings.Profile.DEFAULTS.integrated,
+          restoreHistory: true,
+        };
+      await setProfile(profile);
+      await tick();
+      const first = view["emulator"];
+      expect.assert(first);
+      const closing = deferred(),
+        close = vi.spyOn(first, "close").mockImplementationOnce(async () => {
+          await closing.promise;
+          first.terminal.dispose();
+        });
+      try {
+        await setProfile({ ...profile, name: "replacement" });
+        await tick();
+        const second = view["emulator"];
+        expect.assert(second && second !== first);
+        expect(close).toHaveBeenCalledOnce();
+        requestSaveLayout.mockClear();
+        await new Promise<void>((resolve) => {
+          first.terminal.write("late output", resolve);
+        });
+        expect(requestSaveLayout).not.toHaveBeenCalled();
+      } finally {
+        closing.resolve(undefined);
+        view["emulator"] = null;
+      }
+    });
+
+    it.each([true, false])(
+      "passes the previous emulator's scrollback with history on and undefined with history off (restoreHistory=%s)",
+      async (restoreHistory) => {
+        const { setProfile, view } = setup(),
+          profile = Settings.Profile.DEFAULTS.integrated;
+        await setProfile({ ...profile, restoreHistory: true });
+        await tick();
+        await setProfile(
+          { ...profile, restoreHistory },
+          { ...serial, data: "incoming" },
+        );
+        await tick();
+        const replacement = vi.mocked(TerminalView.EMULATOR).mock.calls[1];
+        expect.assert(replacement);
+        // With history on, this records 3.30.1's behaviour: the running
+        // emulator's output wins over an incoming serial. It is not a rule.
+        expect(replacement[2]).toEqual(restoreHistory ? serial : undefined);
+        view["emulator"] = null;
+      },
+    );
+  });
+
   describe("getDisplayText", () => {
     it("returns title directly when showTerminalTabPrefix is disabled", async () => {
       const { WorkspaceLeaf } = await import("obsidian");
@@ -7112,7 +7323,7 @@ describe("ConPTY reflow on Windows Terminal's console host", () => {
         settings,
       } as unknown as ConstructorParameters<typeof View>[0],
       view = new TestView(context, new WorkspaceLeaf());
-    // The view saves the layout on every parse and resize of its terminal.
+    // History-enabled profiles request a layout save on parse and resize.
     Object.assign(view.app.workspace, { requestSaveLayout: vi.fn() });
     view.start(profile);
     await vi.waitFor(() => {

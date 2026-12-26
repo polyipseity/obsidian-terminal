@@ -48,7 +48,11 @@ import type { LigaturesAddon } from "@xterm/addon-ligatures";
 import type { SearchAddon } from "@xterm/addon-search";
 import type { Unicode11Addon } from "@xterm/addon-unicode11";
 import type { WebLinksAddon } from "@xterm/addon-web-links";
-import { type ITerminalOptions, Terminal } from "@xterm/xterm";
+import {
+  type IDisposable,
+  type ITerminalOptions,
+  Terminal,
+} from "@xterm/xterm";
 import { noop, once } from "es-toolkit/function";
 import {
   type Command,
@@ -671,6 +675,7 @@ export class TerminalView extends ItemView {
   readonly #renameMenus = new WeakSet<Menu>();
   #renameDialog: RenameTerminalModal | null = null;
   #emulator0: TerminalView.EMULATOR | null = null;
+  #historySaveListeners: readonly IDisposable[] = [];
   #find0:
     readonly [ReturnType<typeof FindComponent>, FindComponent$.Props] | null =
     null;
@@ -770,20 +775,22 @@ export class TerminalView extends ItemView {
   }
 
   protected set state(value: TerminalView.State) {
-    const value2 = cloneAsWritable(value);
+    const value2 = cloneAsWritable(value),
+      previousProfile = this.state.profile;
     let cachedSerial = value2.serial;
     this.#state = Object.defineProperty(value2, "serial", {
       configurable: false,
       enumerable: true,
       get: (): TerminalView.State["serial"] => {
-        // Cache the serial regardless if the serial needs to be saved.
+        if (!restoresHistory(value2.profile)) return null;
         cachedSerial = this.emulator?.serialize() ?? cachedSerial;
-        return value2.profile.type !== "invalid" &&
-          value2.profile.restoreHistory
-          ? cachedSerial
-          : null;
+        return cachedSerial;
       },
     });
+    // The current emulator can still produce output while its replacement starts.
+    if (restoresHistory(previousProfile) !== restoresHistory(value2.profile)) {
+      this.#updateHistorySaveListeners();
+    }
     this.redrawHeader();
   }
 
@@ -797,6 +804,20 @@ export class TerminalView extends ItemView {
       );
     });
     this.#emulator0 = val;
+    this.#updateHistorySaveListeners();
+  }
+
+  #updateHistorySaveListeners(): void {
+    for (const listener of this.#historySaveListeners) listener.dispose();
+    this.#historySaveListeners = [];
+    if (this.emulator && restoresHistory(this.state.profile)) {
+      const { terminal } = this.emulator,
+        { requestSaveLayout } = this.app.workspace;
+      this.#historySaveListeners = [
+        terminal.onWriteParsed(requestSaveLayout),
+        terminal.onResize(requestSaveLayout),
+      ];
+    }
   }
 
   protected set find(
@@ -1898,9 +1919,6 @@ export class TerminalView extends ItemView {
         },
         leaf,
         state: { profile, cwd, serial },
-        app: {
-          workspace: { requestSaveLayout },
-        },
       } = this,
       noticeSpawn = (): void => {
         notice2(
@@ -2361,8 +2379,6 @@ export class TerminalView extends ItemView {
             },
           );
         terminal.unicode.activeVersion = "11";
-        terminal.onWriteParsed(requestSaveLayout);
-        terminal.onResize(requestSaveLayout);
         terminal.onTitleChange((title) => {
           this.rawTitle = title;
         });
@@ -2467,6 +2483,7 @@ export class TerminalView extends ItemView {
           }
         });
 
+        this.emulator = emulator;
         emulator.resize().catch(warn);
         onResize(ele, (ent) => {
           if (
@@ -2478,7 +2495,6 @@ export class TerminalView extends ItemView {
           }
           emulator.resize(false).catch(warn);
         });
-        this.emulator = emulator;
         if (focus) {
           terminal.focus();
         }
@@ -2487,6 +2503,10 @@ export class TerminalView extends ItemView {
       });
     });
   }
+}
+
+function restoresHistory(profile: Settings.Profile): boolean {
+  return profile.type !== "invalid" && profile.restoreHistory;
 }
 
 /**
