@@ -9,15 +9,11 @@ import { cloneDeep } from "es-toolkit/object";
 import { isEqual } from "es-toolkit/predicate";
 import type { DeepWritable } from "ts-essentials";
 import type { Settings } from "../settings-data.js";
+import { CONPTY_REFLOW_BUILD_NUMBER } from "./conpty-reflow.js";
 import { DEFAULT_LINK_HANDLER } from "./profile-presets.js";
 import type { ConPtyConsoleHost } from "./pseudoterminal.js";
 
-/**
- * The first Windows build whose ConPTY leaves line reflow to the terminal.
- * Below it, xterm.js does not reflow on resize and guesses which lines wrap,
- * because that ConPTY re-sends wrapped lines itself.
- */
-export const CONPTY_REFLOW_BUILD_NUMBER = 21376;
+export { CONPTY_REFLOW_BUILD_NUMBER };
 
 export interface TerminalBackendOptions {
   /** Platform the terminal runs on. Defaults to the current platform. */
