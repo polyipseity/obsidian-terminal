@@ -2277,6 +2277,7 @@ export class TerminalView extends ItemView {
               }),
               ligatures: new LigaturesAddon({}),
               renderer: new RendererAddon(
+                ele,
                 () => new CanvasAddon(),
                 () => new WebglAddon(false),
               ),
@@ -2613,14 +2614,11 @@ export class TerminalView extends ItemView {
         this.emulator = emulator;
         emulator.resize().catch(warn);
         onResize(ele, (ent) => {
-          if (
-            ent.contentBoxSize.every(
-              (size) => size.blockSize <= 0 || size.inlineSize <= 0,
-            )
-          ) {
-            return;
-          }
-          emulator.resize(false).catch(warn);
+          const shown = ent.contentBoxSize.some(
+            (size) => size.blockSize > 0 && size.inlineSize > 0,
+          );
+          renderer.setVisible(shown);
+          if (shown) emulator.resize(false).catch(warn);
         });
         if (focus) {
           terminal.focus();

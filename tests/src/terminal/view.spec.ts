@@ -1333,6 +1333,55 @@ describe("src/terminal/view.ts", () => {
       }
     });
 
+    it("shows and resizes the terminal when any observed content box has area", async () => {
+      const exit = Promise.withResolvers<number>(),
+        view = await startView(
+          Promise.resolve({ ...pseudoterminal(), onExit: exit.promise }),
+        );
+      try {
+        const emulator = view["emulator"],
+          registration = vi.mocked(library.onResize).mock.calls[0];
+        if (!emulator || !registration)
+          throw new Error("Missing emulator or resize observer");
+        const [target, observeResize] = registration,
+          setVisible = vi.spyOn(emulator.addons.renderer, "setVisible"),
+          resize = vi.spyOn(emulator, "resize").mockClear(),
+          hidden = { blockSize: 0, inlineSize: 0 },
+          shown = { blockSize: 80, inlineSize: 100 },
+          report = (contentBoxSize: readonly ResizeObserverSize[]): void => {
+            observeResize({
+              borderBoxSize: [],
+              contentBoxSize,
+              contentRect: target.getBoundingClientRect(),
+              devicePixelContentBoxSize: [],
+              target,
+            });
+          };
+
+        report([hidden]);
+        expect(setVisible).toHaveBeenCalledExactlyOnceWith(false);
+        expect(resize).not.toHaveBeenCalled();
+
+        report([{ blockSize: 0, inlineSize: 100 }]);
+        report([{ blockSize: 80, inlineSize: 0 }]);
+        expect(setVisible.mock.calls).toEqual([[false], [false], [false]]);
+        expect(resize).not.toHaveBeenCalled();
+        setVisible.mockClear();
+
+        report([shown]);
+        expect(setVisible).toHaveBeenCalledExactlyOnceWith(true);
+        expect(resize).toHaveBeenCalledExactlyOnceWith(false);
+        expect(setVisible).toHaveBeenCalledBefore(resize);
+
+        report([hidden, shown]);
+        expect(setVisible.mock.calls).toEqual([[true], [true]]);
+        expect(resize.mock.calls).toEqual([[false], [false]]);
+      } finally {
+        view.stopEmulator();
+        exit.resolve(0);
+      }
+    });
+
     it("opens vault file links outside the terminal's own leaf", async () => {
       const exit = Promise.withResolvers<number>(),
         view = await startView(
