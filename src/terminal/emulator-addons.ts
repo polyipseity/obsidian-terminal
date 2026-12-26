@@ -2524,9 +2524,14 @@ interface PendingComposition {
  * On every platform, the addon waits for xterm to send a pending IME commit,
  * then sends its own key output to the PTY in event order. When a mapping or
  * Option passthrough queues text, cancelling the keydown keeps the textarea
- * from adding its own character or line break to the commit. A mapped key that
- * would move the textarea's caret is cancelled even when nothing is pending:
- * xterm sends composed text from the end of the textarea.
+ * from adding its own character or line break to the commit. A mapped arrow
+ * key, Home, End, PageUp or PageDown is cancelled even when nothing is pending.
+ * Every mapped key puts the textarea's caret at the end before the browser
+ * handles it, unless it is passed through or left to Obsidian: xterm sends
+ * composed text from there. In screen reader mode the caret stays, because the
+ * textarea mirrors the input line there. Known gap in that mode: Cmd or Option
+ * with Left or Right moves only the shell's cursor, because that key is
+ * cancelled.
  *
  * ConPTY terminals can activate Win32 input mode with `DECSET 9001`. The
  * mode handlers are registered on Windows and honoured only while the
@@ -3086,6 +3091,13 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
     // began, so an IME that composes before that end sends older text instead.
     if (CustomKeyEventHandlerAddon.#CARET_KEYS.has(event.key)) {
       event.preventDefault();
+    }
+    // A key without a mapping, such as Cmd+Up on macOS, may have moved the
+    // caret there before this one. Put it back at the end before the browser
+    // handles the key: Shift+Enter adds a line break at the caret.
+    const { textarea } = terminal;
+    if (textarea && !terminal.options.screenReaderMode) {
+      textarea.setSelectionRange(textarea.value.length, textarea.value.length);
     }
     return false;
   }

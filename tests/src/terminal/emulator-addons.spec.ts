@@ -3111,6 +3111,84 @@ describe("IME composition ordering on Linux and macOS", () => {
     expect(sent.mock.calls.flat()).toEqual([out, "안"]);
   });
 
+  it.each([
+    {
+      name: "Cmd+Right",
+      init: { key: "ArrowRight", keyCode: 39, metaKey: true },
+      out: "\x05",
+    },
+    { name: "Shift+Enter", init: shiftEnter, out: "\x1b\r" },
+    {
+      name: "Cmd+Backspace",
+      init: { key: "Backspace", keyCode: 8, metaKey: true },
+      out: "\x15",
+    },
+    {
+      name: "Option+Backspace",
+      init: { altKey: true, key: "Backspace", keyCode: 8 },
+      out: "\x17",
+    },
+    {
+      name: "Option+Delete",
+      init: { altKey: true, key: "Delete", keyCode: 46 },
+      out: "\x1bd",
+    },
+  ])(
+    "sends only 안 composed after Cmd+Up, then $name on macOS",
+    ({ init, out }) => {
+      openTerminal("darwin");
+      startComposition("커밋 해줘");
+      composition("compositionend", "커밋 해줘");
+      vi.runAllTimers();
+      sent.mockClear();
+
+      // Cmd+Up has no mapping and xterm sends nothing for it, so the browser
+      // moves the caret to the start. happy-dom does not: move it here.
+      const unmapped = key("keydown", {
+        key: "ArrowUp",
+        keyCode: 38,
+        metaKey: true,
+      });
+      expect(unmapped.defaultPrevented).toBe(false);
+      textarea.setSelectionRange(0, 0);
+      // The line break or deletion that the browser adds for the last four
+      // keys is left out. It would happen at the caret too.
+      key("keydown", init);
+      expect(sent.mock.calls.flat()).toEqual([out]);
+
+      // The IME composes where the caret is now.
+      const { selectionStart, value } = textarea;
+      composition("compositionstart");
+      composition("compositionupdate", "안");
+      edit(
+        `${value.slice(0, selectionStart)}안${value.slice(selectionStart)}`,
+        {
+          data: "안",
+          inputType: "insertCompositionText",
+          isComposing: true,
+        },
+      );
+      composition("compositionend", "안");
+      vi.runAllTimers();
+
+      expect(sent.mock.calls.flat()).toEqual([out, "안"]);
+    },
+  );
+
+  it("leaves the caret where it is in screen reader mode", () => {
+    openTerminal("darwin");
+    terminal.options.screenReaderMode = true;
+    // xterm lets the textarea mirror the input line: the shell's cursor is
+    // where Left was pressed, and scrolling does not move it.
+    textarea.value = "git push";
+    textarea.setSelectionRange(3, 3);
+    const keydown = key("keydown", { key: "PageUp", keyCode: 33 });
+
+    // xterm does not cancel PageUp in this mode, so the mapping has run.
+    expect(keydown.defaultPrevented).toBe(true);
+    expect([textarea.selectionStart, textarea.selectionEnd]).toEqual([3, 3]);
+  });
+
   it("cancels a mapped caret key that sends nothing", () => {
     openTerminal("darwin");
     const keydown = key("keydown", { key: "Home" });
