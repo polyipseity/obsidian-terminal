@@ -6,7 +6,7 @@ import {
 import { Server } from "node:net";
 import { PassThrough } from "node:stream";
 import { App } from "obsidian";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { TerminalPlugin } from "../../../src/main.js";
 import { DisposerAddon } from "../../../src/terminal/emulator-addons.js";
 import { XtermTerminalEmulator } from "../../../src/terminal/emulator.js";
@@ -19,6 +19,7 @@ import {
   RefPsuedoterminal,
   WindowsNamedPipeControlChannel,
 } from "../../../src/terminal/pseudoterminal.js";
+import { writePromise } from "../../../src/terminal/utils.js";
 import { tick } from "../../support/helpers.js";
 
 // ConPTY consumes the plugin's context; plugin loading and UI setup are outside
@@ -68,6 +69,269 @@ function stubAddons(
     serialize: Object.assign(new TestAddon(), { serialize: (): string => "" }),
   };
 }
+
+describe("XtermTerminalEmulator history snapshots", () => {
+  function open(restored?: XtermTerminalEmulator.State) {
+    const emulator = new XtermTerminalEmulator(
+        document.createElement("div"),
+        vi.fn((): Pseudoterminal => ({
+          kill: vi.fn(),
+          onExit: Promise.resolve(0),
+          pipe: vi.fn(),
+        })),
+        restored,
+        { cols: 12, rows: 3, scrollback: 4 },
+      ),
+      { terminal } = emulator,
+      addon = emulator.addons.serialize,
+      freshData = addon.serialize.bind(addon),
+      serialize = vi.spyOn(addon, "serialize");
+    onTestFinished(async () => emulator.close());
+
+    function snapshot(): XtermTerminalEmulator.State {
+      const state = emulator.serialize(),
+        { normal } = terminal.buffer;
+      expect(state).toEqual({
+        columns: terminal.cols,
+        data: freshData({ excludeAltBuffer: true, excludeModes: true }),
+        rows: terminal.rows,
+        scrollLine: normal.viewportY === normal.baseY ? -1 : normal.viewportY,
+      });
+      expect(Object.isFrozen(state)).toBe(true);
+      expect(emulator.serialize()).toBe(state);
+      return state;
+    }
+
+    return { emulator, terminal, snapshot, serialize };
+  }
+
+  it("only walks scrollback for terminals that changed between saves", async () => {
+    const idle = open(),
+      busy = open();
+    await writePromise(idle.terminal, "idle history");
+    const saved = idle.snapshot();
+    idle.terminal.select(0, 0, 4);
+    for (const text of ["first\r", "other\r"]) {
+      await writePromise(busy.terminal, text);
+      expect(busy.snapshot().data).toContain(text.trim());
+      expect(idle.snapshot()).toBe(saved);
+    }
+    expect(idle.serialize).toHaveBeenCalledExactlyOnceWith({
+      excludeAltBuffer: true,
+      excludeModes: true,
+    });
+    expect(busy.serialize).toHaveBeenCalledTimes(2);
+  });
+
+  it("reuses the saved history snapshot once replay finishes", async () => {
+    const { emulator, snapshot, serialize } = open({
+      columns: 12,
+      rows: 3,
+      scrollLine: -1,
+      data: "restored\r",
+    });
+    expect(emulator.serialize().data).toBe("");
+    expect(serialize).toHaveBeenCalledTimes(1);
+    await emulator.pseudoterminal;
+    expect(snapshot().data).toContain("restored");
+    expect(serialize).toHaveBeenCalledTimes(2);
+  });
+
+  it("matches fresh history through trimming, buffer switches, reflow and scrolling", async () => {
+    // Give xterm measurable cells so its real viewport can scroll in happy-dom.
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(256);
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(16);
+    const { terminal, snapshot, serialize } = open();
+    await writePromise(terminal, "0\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n");
+    const full = snapshot();
+    await writePromise(terminal, "7\r\n");
+    expect(snapshot().data).not.toBe(full.data);
+
+    // The normal cursor ends where it started in both mixed-buffer writes.
+    await writePromise(terminal, "first\r\x1b[?1049h");
+    const entered = snapshot();
+    await writePromise(terminal, "alt\r\nscreen\r\noutput\r\n");
+    expect(snapshot()).toBe(entered);
+    expect(serialize).toHaveBeenCalledTimes(3);
+    await writePromise(terminal, "\x1b[?1049lother\r\x1b[?1049h");
+    expect(snapshot().data).toContain("other");
+    await writePromise(terminal, "\x1b[?1049l");
+    snapshot();
+
+    await writePromise(terminal, "a wrapped history line\r\n");
+    snapshot();
+    terminal.resize(8, 4);
+    expect(snapshot().columns).toBe(8);
+    terminal.scrollToTop();
+    expect(snapshot().scrollLine).toBe(0);
+    terminal.scrollToBottom();
+    expect(snapshot().scrollLine).toBe(-1);
+    expect(serialize).toHaveBeenCalledTimes(9);
+  });
+
+  it("refreshes history when increasing scrollback clamps the cursor on a full row", async () => {
+    const { terminal, snapshot } = open(),
+      { normal } = terminal.buffer,
+      row = { baseY: 0, cursorY: 0, length: 3 };
+    await writePromise(terminal, "abcdefghijkl");
+    const before = snapshot();
+    expect(normal).toMatchObject({ ...row, cursorX: 12 });
+
+    terminal.options.scrollback = 5;
+    expect(normal).toMatchObject({ ...row, cursorX: 11 });
+    expect(snapshot().data).not.toBe(before.data);
+  });
+
+  it("drops cleared rows when only the cursor row changes", async () => {
+    const { terminal, snapshot } = open(),
+      { normal } = terminal.buffer;
+    await writePromise(terminal, "a\r\nb\r\nc");
+    const before = snapshot();
+    expect(before.scrollLine).toBe(-1);
+    expect(before.data).toContain("a");
+    expect(normal).toMatchObject({
+      baseY: 0,
+      length: 3,
+      cursorX: 1,
+      cursorY: 2,
+    });
+
+    terminal.clear();
+    expect(normal).toMatchObject({
+      baseY: 0,
+      length: 3,
+      cursorX: 1,
+      cursorY: 0,
+    });
+    const after = snapshot();
+    expect(after.scrollLine).toBe(-1);
+    expect(after.data).not.toContain("a");
+    expect(after.data).toContain("c");
+  });
+
+  it("drops cleared scrollback while the viewport stays pinned to the bottom", async () => {
+    const { terminal, snapshot } = open(),
+      { normal } = terminal.buffer;
+    // Home the cursor on the first visible row so clear() leaves it in place.
+    await writePromise(
+      terminal,
+      "0\r\nold one\r\nold two\r\n3\r\n4\r\nkeep\r\n6\r\n7\x1b[H",
+    );
+    const before = snapshot();
+    expect(normal).toMatchObject({
+      baseY: 4,
+      length: 7,
+      cursorX: 0,
+      cursorY: 0,
+    });
+    expect(before.scrollLine).toBe(-1);
+    expect(before.data).toContain("old one");
+    expect(before.data).toContain("old two");
+
+    terminal.clear();
+    expect(normal).toMatchObject({
+      baseY: 0,
+      length: 3,
+      cursorX: 0,
+      cursorY: 0,
+    });
+    const after = snapshot();
+    expect(after).not.toBe(before);
+    expect(after.scrollLine).toBe(-1);
+    expect(after.data).not.toContain("old");
+    expect(after.data).toContain("keep");
+  });
+
+  it.each([
+    ["foreground", "\x1b[31m", "\x1b[39m"],
+    ["background", "\x1b[44m", "\x1b[49m"],
+    ["curly underline", "\x1b[4:3m", "\x1b[24m"],
+    [
+      "open OSC 8 link",
+      "\x1b]8;id=test;https://example.org\x07",
+      "\x1b]8;;\x07",
+    ],
+  ])(
+    "tracks the shared cursor style (%s) while ignoring alternate-screen text",
+    async (_style, apply, clear) => {
+      const { terminal, snapshot, serialize } = open();
+      await writePromise(terminal, "shell\x1b[?1049h");
+      const shell = snapshot();
+      await writePromise(terminal, `${apply}text`);
+      const styled = snapshot();
+      expect(styled.data).not.toBe(shell.data);
+      // The redraw returns to the same attributes before the next save.
+      await writePromise(terminal, `${clear}plain${apply}styled`);
+      expect(snapshot()).toBe(styled);
+      await writePromise(terminal, "\x1b[?1049l");
+      expect(snapshot()).toEqual(shell);
+      expect(serialize).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it("tracks the changed hyperlink underline after restoring the alternate-screen cursor", async () => {
+    const { terminal, snapshot } = open();
+    await writePromise(
+      terminal,
+      "shell\x1b[?1049h\x1b]8;id=a;https://example.org\x07\x1b7",
+    );
+    const linked = snapshot();
+    // Restoring the cursor restores fg and bg, but leaves the link closed.
+    await writePromise(terminal, "\x1b]8;;\x07\x1b8");
+    expect(snapshot().data).not.toBe(linked.data);
+  });
+
+  it.each(["normal", "alternate"])(
+    "drops the last normal row after shrinking and growing with the %s buffer active",
+    async (buffer) => {
+      const { terminal, snapshot } = open(),
+        { cols, rows } = terminal;
+      await writePromise(terminal, "top\r\n\r\nbelow\x1b[2A");
+      if (buffer === "alternate") await writePromise(terminal, "\x1b[?1049h");
+      expect(terminal.buffer.active.type).toBe(buffer);
+      const before = snapshot();
+      expect(before.data).toContain("below");
+
+      terminal.resize(cols, rows - 1);
+      terminal.resize(cols, rows);
+      const after = snapshot();
+      expect(after).not.toBe(before);
+      expect(after.data).not.toContain("below");
+    },
+  );
+
+  it("refreshes after a synchronous reset with identical cursor and buffer dimensions", async () => {
+    const { terminal, snapshot } = open();
+    await writePromise(terminal, "erase me\r");
+    expect(snapshot().data).toContain("erase me");
+    terminal.reset();
+    expect(snapshot().data).toBe("");
+  });
+
+  it("observes an in-place edit in the callback of a non-empty write before onWriteParsed fires", async () => {
+    const { emulator, terminal, snapshot } = open();
+    await writePromise(terminal, "first\r");
+    const before = snapshot(),
+      during = await new Promise<XtermTerminalEmulator.State>((resolve) => {
+        terminal.write("other\r", () => {
+          resolve(emulator.serialize());
+        });
+      });
+    expect(during.data).not.toBe(before.data);
+    expect(during).toEqual(snapshot());
+  });
+
+  it("detects normal scrollback trimmed by a live option change on the alternate screen", async () => {
+    const { terminal, snapshot } = open();
+    await writePromise(
+      terminal,
+      "one\r\ntwo\r\nthree\r\nfour\r\nfive\x1b[?1049h",
+    );
+    expect(snapshot().data).toContain("one");
+    terminal.options.scrollback = 0;
+    expect(snapshot().data).not.toContain("one");
+  });
+});
 
 describe("XtermTerminalEmulator lifecycle", () => {
   it.each([
