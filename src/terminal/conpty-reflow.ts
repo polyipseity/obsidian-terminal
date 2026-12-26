@@ -485,7 +485,12 @@ interface TextBelowCursor {
 function textBelowCursor(buffer: IBuffer): TextBelowCursor | undefined {
   const cursor = buffer.baseY + buffer.cursorY;
   let end = cursor;
-  while (buffer.getLine(end + 1)?.isWrapped === true) {
+  // Stop at the last row: past the end of a full buffer, `getLine` starts over
+  // at the top, and this would never end when one line fills the whole buffer.
+  while (
+    end + 1 < buffer.length &&
+    buffer.getLine(end + 1)?.isWrapped === true
+  ) {
     ++end;
   }
   let last = buffer.length - 1;
