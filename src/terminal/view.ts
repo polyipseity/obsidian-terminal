@@ -1,6 +1,8 @@
 import {
   type $App,
   type $HotkeyManager,
+  type $Workspace,
+  type $WorkspaceLeaf,
   DialogModal,
   FindComponent,
   type FindComponent$,
@@ -659,6 +661,15 @@ export class EditTerminalModal extends DialogModal {
   }
 }
 
+interface WindowTitleOwner {
+  readonly updateTitle: () => void;
+}
+
+/** Both the main workspace and each popout have this private Obsidian method. */
+function canUpdateWindowTitle(owner: object): owner is WindowTitleOwner {
+  return "updateTitle" in owner && typeof owner.updateTitle === "function";
+}
+
 export class TerminalView extends ItemView {
   public static readonly type = new UnnamespacedID(
     DOMClasses2.Namespaced.TERMINAL,
@@ -672,6 +683,10 @@ export class TerminalView extends ItemView {
   static #namespacedType: string;
   static #focusedScopeIDs = new Set<string>();
   #rawTitle0 = "";
+  #cancelTitleRedraw: (() => void) | null = null;
+  // A pending frame can skip this title until Obsidian reads an interim one.
+  #titleBeforeFrame: string | null = null;
+  #titleRedrawClosed = false;
   readonly #renameMenus = new WeakSet<Menu>();
   #renameDialog: RenameTerminalModal | null = null;
   #emulator0: TerminalView.EMULATOR | null = null;
@@ -791,6 +806,7 @@ export class TerminalView extends ItemView {
     if (restoresHistory(previousProfile) !== restoresHistory(value2.profile)) {
       this.#updateHistorySaveListeners();
     }
+    this.#renameDialog?.updatePlaceholder(this.titleGenerated);
     this.redrawHeader();
   }
 
@@ -833,8 +849,102 @@ export class TerminalView extends ItemView {
   }
 
   protected set rawTitle(value: string) {
+    if (value === this.#rawTitle0) return;
+    // OSC changes only the generated title. A rename masks it completely.
+    const before =
+      this.#titleRedrawClosed || this.#cancelTitleRedraw || this.state.userTitle
+        ? null
+        : (this.#shownTitle ?? this.getDisplayText());
     this.#rawTitle0 = value;
-    this.redrawHeader();
+    this.#renameDialog?.updatePlaceholder(this.titleGenerated);
+    if (before !== null && before !== this.getDisplayText()) {
+      this.#titleBeforeFrame = before;
+      this.#scheduleTitleRedraw();
+    }
+  }
+
+  #scheduleTitleRedraw(): void {
+    const win = activeSelf(this.contentEl),
+      flush = (): void => {
+        if (this.#cancelTitleRedraw !== cancel) return;
+        cancel();
+        const owner = activeSelf(this.contentEl);
+        if (owner === win || owner.document.hidden) {
+          const before = this.#titleBeforeFrame;
+          this.#titleBeforeFrame = null;
+          const title = this.getDisplayText();
+          if (title !== before) this.#redrawTitle(title);
+        } else {
+          // The tab moved to another window before its frame came.
+          this.#scheduleTitleRedraw();
+        }
+      },
+      frame =
+        !win.closed && typeof win.requestAnimationFrame === "function"
+          ? win.requestAnimationFrame(flush)
+          : null,
+      // A deadline in the main window, which outlives popouts: a frame can
+      // stall while its window gets none, or vanish when that window closes.
+      timer = self.setTimeout(flush, 250),
+      cancel = (): void => {
+        this.#cancelTitleRedraw = null;
+        self.clearTimeout(timer);
+        if (frame !== null && !win.closed) win.cancelAnimationFrame(frame);
+      };
+    this.#cancelTitleRedraw = cancel;
+  }
+
+  /** Obsidian takes the caption from the most recent visible leaf in the window. */
+  #providesWindowTitle(): boolean {
+    const {
+        leaf,
+        app: { workspace },
+      } = this,
+      root = leaf.getRoot();
+    if (root === workspace.leftSplit || root === workspace.rightSplit) {
+      return false;
+    }
+    return workspace.getMostRecentLeaf(leaf.getContainer()) === leaf;
+  }
+
+  /** Refreshes the tab, pane title and owning window without a layout change. */
+  #redrawTitle(title: string): void {
+    const { workspace } = this.app,
+      drawn = revealPrivateFilter<[$WorkspaceLeaf, $Workspace]>()(
+        this.context,
+        [this.leaf, workspace],
+        (leaf, main) => {
+          if (
+            typeof leaf.updateHeader !== "function" ||
+            !("titleEl" in this) ||
+            !instanceOf(this.titleEl, Node)
+          ) {
+            return false;
+          }
+          // Obsidian formats each window's title from its own selected leaf.
+          const owner = this.#providesWindowTitle()
+            ? activeSelf(this.contentEl) === self
+              ? main
+              : leaf.getContainer()
+            : null;
+          if (owner !== null && !canUpdateWindowTitle(owner)) return false;
+          leaf.updateHeader();
+          this.titleEl.textContent = title;
+          owner?.updateTitle();
+          return true;
+        },
+        () => false,
+      );
+    if (!drawn) {
+      this.redrawHeader();
+      return;
+    }
+    this.#recordShownTitle(title);
+  }
+
+  #cancelTitleWork(): void {
+    this.#cancelTitleRedraw?.();
+    this.#titleBeforeFrame = null;
   }
 
   /**
@@ -1217,16 +1327,21 @@ export class TerminalView extends ItemView {
   }
 
   public getDisplayText(): string {
-    if (this.context.settings.value.showTerminalTabPrefix) {
-      return this.context.language.value.t(
-        `components.${TerminalView.type.id}.display-name`,
-        {
-          interpolation: { escapeValue: false },
-          title: this.title,
-        },
-      );
+    const text = this.context.settings.value.showTerminalTabPrefix
+      ? this.context.language.value.t(
+          `components.${TerminalView.type.id}.display-name`,
+          {
+            interpolation: { escapeValue: false },
+            title: this.title,
+          },
+        )
+      : this.title;
+    if (this.#titleBeforeFrame !== null && text !== this.#titleBeforeFrame) {
+      // Activation or another host redraw can display this title before our
+      // frame. Returning to the original title must then repaint it.
+      this.#titleBeforeFrame = null;
     }
-    return this.title;
+    return text;
   }
 
   /**
@@ -1573,7 +1688,15 @@ export class TerminalView extends ItemView {
     this.register(() => header?.removeEventListener("dblclick", rename));
   }
 
+  public override onunload(): void {
+    // Disposing the emulator can reset its title after the view unloads.
+    this.#titleRedrawClosed = true;
+    this.#cancelTitleWork();
+    super.onunload();
+  }
+
   protected override async onOpen(): Promise<void> {
+    this.#titleRedrawClosed = false;
     await super.onOpen();
     const { focusedScope } = TerminalView,
       { context, contentEl, app } = this,
@@ -1583,6 +1706,7 @@ export class TerminalView extends ItemView {
 
     this.register(
       language.onChangeLanguage.listen(() => {
+        this.#renameDialog?.updatePlaceholder(this.titleGenerated);
         this.redrawHeader();
         this.#renameDialog?.updateLabels();
         if (this.find) {
@@ -1684,10 +1808,13 @@ export class TerminalView extends ItemView {
    * `updateView` returns. The first title a view gives its tab does not.
    */
   protected redrawHeader(): void {
-    this.#renameDialog?.updatePlaceholder(this.titleGenerated);
+    this.#cancelTitleWork();
     updateView(this.context, this);
-    const title = this.getDisplayText(),
-      before = this.#shownTitle;
+    this.#recordShownTitle(this.getDisplayText());
+  }
+
+  #recordShownTitle(title: string): void {
+    const before = this.#shownTitle;
     this.#shownTitle = title;
     if (before !== null && title !== before) {
       this.#tabStatus?.titleChanged();

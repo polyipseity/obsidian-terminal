@@ -4833,6 +4833,7 @@ describe("program status on the tab", () => {
     });
     const { leaf, view } = makeTerminalLeaf(context),
       header = document.createElement("div"),
+      requestSaveLayout = vi.fn<() => void>(),
       /** Whether each icon Obsidian drew was registered when it drew it. */
       registeredWhenDrawn: boolean[] = [],
       // As Obsidian does: it draws the icon the view names.
@@ -4904,7 +4905,7 @@ describe("program status on the tab", () => {
         }),
         onResize: vi.fn(),
         onTitleChange: vi.fn<(listener: (title: string) => void) => void>(),
-        onWriteParsed: vi.fn(),
+        onWriteParsed: vi.fn<(listener: () => void) => void>(),
         parser,
         unicode: {},
       },
@@ -4928,7 +4929,10 @@ describe("program status on the tab", () => {
         spy.mock.calls.filter(([name]) => name === type).length,
       registerEvent = vi.spyOn(view, "registerEvent");
     Object.assign(leaf, { tabHeaderEl: header, updateHeader });
-    Object.assign(workspace, { requestUpdateLayout: vi.fn() });
+    Object.assign(workspace, {
+      requestSaveLayout,
+      requestUpdateLayout: vi.fn(),
+    });
     Object.assign(view.contentEl, { onWindowMigrated: follow });
     vi.spyOn(library, "awaitCSS").mockImplementation(async (element) => {
       Object.assign(element, { onWindowMigrated: moved });
@@ -5004,6 +5008,7 @@ describe("program status on the tab", () => {
       registered,
       registerEvent,
       replay,
+      requestSaveLayout,
       /**
        * What the feature has done and left behind. Asked the same way in
        * every state, so that "nothing" under None is measured with what
@@ -5027,11 +5032,12 @@ describe("program status on the tab", () => {
         windowFollowers: follow.mock.calls.length,
       }),
       terminal,
-      /** The program sets the terminal's title, as `OSC 0` or `OSC 2` does. */
+      /** One xterm write: parse the OSC title, then notify write listeners. */
       title: (title: string): void => {
         for (const [listener] of terminal.onTitleChange.mock.calls) {
           listener(title);
         }
+        for (const [listener] of terminal.onWriteParsed.mock.calls) listener();
       },
       updateHeader,
       view,
@@ -5287,6 +5293,578 @@ describe("program status on the tab", () => {
     },
   );
 
+  describe("OSC title redraws", () => {
+    let originalDocumentTitle: string;
+
+    beforeEach(() => {
+      originalDocumentTitle = document.title;
+      vi.useFakeTimers({
+        toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+      });
+    });
+
+    afterEach(() => {
+      document.title = originalDocumentTitle;
+    });
+
+    async function openTitles(tabStatus: Settings.TabStatus = "none") {
+      const opened = await openTerminal(tabStatus, {
+        settings: { showTerminalTabPrefix: false },
+      });
+      const { header, view, workspace } = opened,
+        mainRoot = view.leaf.getContainer(),
+        tabText = document.createElement("span"),
+        titleEl = document.createElement("div"),
+        hidden = new Set<WorkspaceLeaf>(),
+        requestUpdateLayout = vi.fn(),
+        getMostRecentLeaf = vi.fn<typeof workspace.getMostRecentLeaf>(
+          (root) =>
+            opened.made.activate.mock.calls.findLast(
+              ([leaf]) =>
+                !hidden.has(leaf) && (!root || leaf.getRoot() === root),
+            )?.[0] ?? null,
+        ),
+        updateTitle = vi.fn(() => {
+          document.title =
+            getMostRecentLeaf(mainRoot)?.view.getDisplayText() ?? "";
+        });
+      header.append(tabText);
+      Object.assign(view, { titleEl });
+      vi.spyOn(view.leaf, "getRoot").mockImplementation(() =>
+        view.leaf.getContainer(),
+      );
+      vi.spyOn(opened.made.next, "getRoot").mockReturnValue(mainRoot);
+      Object.assign(workspace, {
+        getMostRecentLeaf,
+        requestUpdateLayout,
+        rootSplit: mainRoot,
+        updateTitle,
+      });
+      vi.spyOn(workspace, "getActiveViewOfType").mockImplementation((type) => {
+        const activeView = opened.made.activate.mock.calls.at(-1)?.[0].view;
+        return activeView instanceof type ? activeView : null;
+      });
+      workspace.setActiveLeaf(view.leaf);
+      opened.updateHeader.mockImplementation(() => {
+        tabText.textContent = view.getDisplayText();
+        return tabText.textContent;
+      });
+      return {
+        ...opened,
+        getMostRecentLeaf,
+        // Selecting another tab during a drag changes visibility without activation.
+        selectTab: (selected: WorkspaceLeaf, previous: WorkspaceLeaf): void => {
+          hidden.add(previous);
+          hidden.delete(selected);
+        },
+        requestUpdateLayout,
+        tabText,
+        titleEl,
+        updateTitle,
+      };
+    }
+
+    function noteTab(view: TerminalView, title: string): WorkspaceLeaf {
+      class NoteView extends View {
+        getViewType(): string {
+          return "markdown";
+        }
+        getDisplayText(): string {
+          return title;
+        }
+      }
+      const leaf = new WorkspaceLeaf(),
+        root = view.leaf.getContainer();
+      leaf.view = new NoteView(leaf);
+      vi.spyOn(leaf, "getRoot").mockReturnValue(root);
+      vi.spyOn(leaf, "getContainer").mockReturnValue(root);
+      return leaf;
+    }
+
+    function moveToPopout(view: TerminalView) {
+      const iframe = document.createElement("iframe");
+      document.body.append(iframe);
+      const popout = iframe.contentWindow;
+      expect.assert(popout);
+      const ownerDocument = popout.document,
+        mainRoot = view.leaf.getContainer(),
+        frame = vi.spyOn(popout, "requestAnimationFrame").mockReturnValue(1),
+        updateTitle = vi.fn((): void => {
+          popout.document.title =
+            view.app.workspace
+              .getMostRecentLeaf(popoutRoot)
+              ?.view.getDisplayText() ?? "";
+        }),
+        popoutRoot = Object.assign({}, mainRoot, { updateTitle });
+      vi.spyOn(view.leaf, "getContainer").mockImplementation(() =>
+        view.contentEl.ownerDocument === ownerDocument ? popoutRoot : mainRoot,
+      );
+      popout.document.body.append(view.contentEl);
+      return { iframe, popout, frame, updateTitle };
+    }
+
+    it("redraws once when the shell repeats a title on the next prompt", async () => {
+      const { drawn, title } = await openTitles();
+      title("shell");
+      runFrames();
+      title("shell");
+      runFrames();
+      expect(drawn()).toEqual(["shell"]);
+    });
+
+    it("draws the last of 100 titles in one frame", async () => {
+      const { drawn, title } = await openTitles();
+      for (let i = 1; i <= 100; i++) title(String(i));
+      expect(drawn()).toEqual([]);
+      expect(frames.size).toBe(1);
+      runFrames();
+      vi.advanceTimersByTime(500);
+      expect(drawn()).toEqual(["100"]);
+    });
+
+    it("keeps a custom title through 100 OSC changes over ten frames", async () => {
+      const {
+        requestSaveLayout,
+        requestUpdateLayout,
+        title,
+        updateHeader,
+        view,
+      } = await openTitles();
+      view["state"] = { ...TerminalView.State.DEFAULT, userTitle: "Build" };
+      updateHeader.mockClear();
+      requestUpdateLayout.mockClear();
+      for (let frame = 0; frame < 10; frame++) {
+        for (let event = 0; event < 10; event++) {
+          title(`${String(frame)}/${String(event)}`);
+        }
+        expect(frames.size).toBe(0);
+        runFrames();
+      }
+      vi.advanceTimersByTime(2000);
+      expect(view.getDisplayText()).toBe("Build");
+      expect(view["rawTitle"]).toBe("9/9");
+      expect(updateHeader).not.toHaveBeenCalled();
+      expect(requestUpdateLayout).not.toHaveBeenCalled();
+      // Restore history is off here (the default): parsed writes request no save, and titles add none.
+      expect(requestSaveLayout).not.toHaveBeenCalled();
+    });
+
+    it("updates the active tab and window each frame and requests no layout save with history off", async () => {
+      const {
+        drawn,
+        requestSaveLayout,
+        requestUpdateLayout,
+        tabText,
+        title,
+        titleEl,
+        updateTitle,
+      } = await openTitles();
+      title("starting");
+      title("build");
+      expect(drawn()).toEqual([]);
+      expect(updateTitle).not.toHaveBeenCalled();
+      expect(requestSaveLayout).not.toHaveBeenCalled();
+      runFrames();
+      expect([
+        tabText.textContent,
+        titleEl.textContent,
+        document.title,
+      ]).toEqual(["build", "build", "build"]);
+      vi.advanceTimersByTime(500);
+      title("testing");
+      title("done");
+      expect(document.title).toBe("build");
+      runFrames();
+      expect([
+        tabText.textContent,
+        titleEl.textContent,
+        document.title,
+      ]).toEqual(["done", "done", "done"]);
+      expect(drawn()).toEqual(["build", "done"]);
+      expect(updateTitle).toHaveBeenCalledTimes(2);
+      expect(requestSaveLayout).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(3000);
+      expect(requestSaveLayout).not.toHaveBeenCalled();
+      expect(requestUpdateLayout).not.toHaveBeenCalled();
+    });
+
+    it("draws ten titles per second for five seconds without requesting a layout", async () => {
+      const { drawn, requestSaveLayout, requestUpdateLayout, title, titleEl } =
+          await openTitles(),
+        titles = Array.from({ length: 50 }, (_, index) => String(index + 1));
+      for (const text of titles) {
+        title(text);
+        expect(frames.size).toBe(1);
+        runFrames();
+        vi.advanceTimersByTime(100);
+      }
+      expect(drawn()).toEqual(titles);
+      expect(titleEl.textContent).toBe("50");
+      expect(document.title).toBe("50");
+      expect(requestSaveLayout).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(3000);
+      expect(requestUpdateLayout).not.toHaveBeenCalled();
+      expect(requestSaveLayout).not.toHaveBeenCalled();
+    });
+
+    it("updates an inactive tab without changing the window title", async () => {
+      const {
+        requestUpdateLayout,
+        tabText,
+        title,
+        titleEl,
+        updateTitle,
+        workspace,
+        made,
+      } = await openTitles();
+      workspace.setActiveLeaf(made.next);
+      title("background");
+      runFrames();
+      expect([tabText.textContent, titleEl.textContent]).toEqual([
+        "background",
+        "background",
+      ]);
+      expect(updateTitle).not.toHaveBeenCalled();
+      expect(requestUpdateLayout).not.toHaveBeenCalled();
+    });
+
+    it("updates the caption when a drag selects the background terminal tab of an active note", async () => {
+      const {
+          requestUpdateLayout,
+          selectTab,
+          title,
+          updateTitle,
+          view,
+          workspace,
+        } = await openTitles(),
+        note = noteTab(view, "Project notes");
+      selectTab(note, view.leaf);
+      workspace.setActiveLeaf(note);
+      updateTitle();
+      expect(document.title).toBe("Project notes");
+      updateTitle.mockClear();
+
+      selectTab(view.leaf, note);
+      title("building");
+      runFrames();
+      expect(workspace.activeLeaf).toBe(note);
+      expect(document.title).toBe("building");
+      expect(updateTitle).toHaveBeenCalledOnce();
+      expect(requestUpdateLayout).not.toHaveBeenCalled();
+    });
+
+    it("keeps the caption on a more recent visible note when the active note is hidden", async () => {
+      const {
+          requestUpdateLayout,
+          selectTab,
+          tabText,
+          title,
+          titleEl,
+          updateTitle,
+          view,
+          workspace,
+        } = await openTitles(),
+        visibleNote = noteTab(view, "Release notes"),
+        activeNote = noteTab(view, "Checklist");
+      workspace.setActiveLeaf(visibleNote);
+      selectTab(activeNote, view.leaf);
+      workspace.setActiveLeaf(activeNote);
+      selectTab(view.leaf, activeNote);
+      updateTitle();
+      expect(document.title).toBe("Release notes");
+      updateTitle.mockClear();
+
+      title("compiling");
+      runFrames();
+      expect([tabText.textContent, titleEl.textContent]).toEqual([
+        "compiling",
+        "compiling",
+      ]);
+      expect(updateTitle).not.toHaveBeenCalled();
+      expect(document.title).toBe("Release notes");
+      expect(requestUpdateLayout).not.toHaveBeenCalled();
+    });
+
+    it("updates a focused right-sidebar terminal's tab and pane without changing the caption", async () => {
+      const {
+        getMostRecentLeaf,
+        requestUpdateLayout,
+        tabText,
+        title,
+        titleEl,
+        updateTitle,
+        view,
+        workspace,
+      } = await openTitles();
+      vi.spyOn(view.leaf, "getRoot").mockReturnValue(workspace.rightSplit);
+      title("sidebar build");
+      runFrames();
+      expect([tabText.textContent, titleEl.textContent]).toEqual([
+        "sidebar build",
+        "sidebar build",
+      ]);
+      expect(updateTitle).not.toHaveBeenCalled();
+      expect(getMostRecentLeaf).not.toHaveBeenCalled();
+      expect(requestUpdateLayout).not.toHaveBeenCalled();
+    });
+
+    it("restores the window caption after activation displays an intermediate title", async () => {
+      const { made, requestUpdateLayout, title, updateTitle, view, workspace } =
+        await openTitles();
+      title("shell");
+      runFrames();
+      expect(document.title).toBe("shell");
+
+      workspace.setActiveLeaf(made.next);
+      title("build");
+      workspace.setActiveLeaf(view.leaf);
+      // When a tab is activated, Obsidian reads its current display text.
+      updateTitle();
+      expect(document.title).toBe("build");
+      title("shell");
+      runFrames();
+      expect(document.title).toBe("shell");
+      expect(requestUpdateLayout).not.toHaveBeenCalled();
+    });
+
+    it.for(["another window", "a hidden note in the popout"])(
+      "updates the selected popout tab's window title while %s has focus",
+      async (focus, { onTestFinished }) => {
+        const {
+            made,
+            requestUpdateLayout,
+            selectTab,
+            tabText,
+            title,
+            updateTitle,
+            view,
+            workspace,
+          } = await openTitles(),
+          {
+            frame,
+            iframe,
+            popout,
+            updateTitle: updatePopoutTitle,
+          } = moveToPopout(view);
+        onTestFinished(() => {
+          iframe.remove();
+          view.contentEl.remove();
+        });
+        workspace.setActiveLeaf(view.leaf);
+        if (focus === "another window") {
+          workspace.setActiveLeaf(made.next);
+        } else {
+          const note = noteTab(view, "Popout notes");
+          selectTab(note, view.leaf);
+          workspace.setActiveLeaf(note);
+          selectTab(view.leaf, note);
+        }
+        title("popout build");
+        expect(frame).toHaveBeenCalledOnce();
+        frame.mock.calls[0]?.[0](0);
+        expect(tabText.textContent).toBe("popout build");
+        expect(popout.document.title).toBe("popout build");
+        expect(updatePopoutTitle).toHaveBeenCalledOnce();
+        expect(updateTitle).not.toHaveBeenCalled();
+        expect(requestUpdateLayout).not.toHaveBeenCalled();
+      },
+    );
+
+    it("uses the full redraw if the active window has no title updater", async () => {
+      const { drawn, requestUpdateLayout, title, titleEl, workspace } =
+        await openTitles();
+      Object.assign(workspace, { updateTitle: undefined });
+      title("fallback");
+      runFrames();
+      expect(drawn()).toEqual(["fallback"]);
+      expect(titleEl.textContent).toBe("fallback");
+      expect(requestUpdateLayout).toHaveBeenCalledOnce();
+    });
+
+    it("returns the new display text before drawing the header", async () => {
+      const { drawn, title, view } = await openTitles();
+      title("vim");
+      expect(view.getDisplayText()).toBe("vim");
+      expect(drawn()).toEqual([]);
+      runFrames();
+      expect(drawn()).toEqual(["vim"]);
+    });
+
+    it("draws the title by the deadline when no frame comes", async () => {
+      const { drawn, title } = await openTitles();
+      title("vim");
+      vi.advanceTimersByTime(249);
+      expect(drawn()).toEqual([]);
+      vi.advanceTimersByTime(1);
+      expect(drawn()).toEqual(["vim"]);
+      runFrames();
+      vi.advanceTimersByTime(500);
+      expect(drawn()).toEqual(["vim"]);
+    });
+
+    it.for(["closed", "missing requestAnimationFrame"])(
+      "uses the main-window deadline when the popout cannot supply frames (%s)",
+      async (reason, { onTestFinished }) => {
+        const { drawn, requestUpdateLayout, title, view } = await openTitles(),
+          { frame, iframe, popout } = moveToPopout(view);
+        onTestFinished(() => {
+          Object.assign(popout, { closed: false });
+          iframe.remove();
+          view.contentEl.remove();
+        });
+        if (reason === "closed") {
+          // The view still belongs to the old window while its tab migrates.
+          Object.assign(popout, { closed: true });
+        } else {
+          Object.assign(popout, { requestAnimationFrame: undefined });
+        }
+        title("working");
+        title("done");
+        expect(frame).not.toHaveBeenCalled();
+        expect(frames.size).toBe(0);
+        vi.advanceTimersByTime(249);
+        expect(drawn()).toEqual([]);
+        vi.advanceTimersByTime(1);
+        expect(drawn()).toEqual(["done"]);
+        expect(requestUpdateLayout).not.toHaveBeenCalled();
+      },
+    );
+
+    it.for([true, false])(
+      "draws a migrated tab in a hidden main window or waits for its frame (hidden %s)",
+      async (hidden, { onTestFinished }) => {
+        const { drawn, title, view } = await openTitles(),
+          { frame, iframe } = moveToPopout(view);
+        onTestFinished(() => {
+          iframe.remove();
+          view.contentEl.remove();
+        });
+        title("working");
+        vi.advanceTimersByTime(200);
+        title("done");
+        vi.spyOn(document, "hidden", "get").mockReturnValue(hidden);
+        document.body.append(view.contentEl);
+        expect(frame).toHaveBeenCalledOnce();
+        frame.mock.calls[0]?.[0](0);
+        expect(drawn()).toEqual(hidden ? ["done"] : []);
+        expect(frames.size).toBe(hidden ? 0 : 1);
+        runFrames();
+        expect(drawn()).toEqual(["done"]);
+        vi.advanceTimersByTime(2000);
+        expect(vi.getTimerCount()).toBe(0);
+        expect(frames.size).toBe(0);
+        expect(drawn()).toEqual(["done"]);
+      },
+    );
+
+    it("uses the popout's frame and recovers a pending title when that window closes", async ({
+      onTestFinished,
+    }) => {
+      const { drawn, title, view, updateTitle } = await openTitles(),
+        {
+          frame,
+          iframe,
+          popout,
+          updateTitle: updatePopoutTitle,
+        } = moveToPopout(view);
+      onTestFinished(() => {
+        iframe.remove();
+        view.contentEl.remove();
+      });
+      title("popout");
+      runFrames();
+      expect(drawn()).toEqual([]);
+      expect(frame).toHaveBeenCalledOnce();
+      frame.mock.calls[0]?.[0](0);
+      expect(drawn()).toEqual(["popout"]);
+      expect(popout.document.title).toBe("popout");
+      expect(updatePopoutTitle).toHaveBeenCalledOnce();
+      expect(updateTitle).not.toHaveBeenCalled();
+
+      title("back in main");
+      expect(frame).toHaveBeenCalledTimes(2);
+      const cancelFrame = vi.spyOn(popout, "cancelAnimationFrame");
+      document.body.append(view.contentEl);
+      iframe.remove();
+      expect(popout.closed).toBe(true);
+      vi.advanceTimersByTime(250);
+      expect(cancelFrame).not.toHaveBeenCalled();
+      expect(drawn()).toEqual(["popout"]);
+      expect(frames.size).toBe(1);
+      runFrames();
+      expect(drawn()).toEqual(["popout", "back in main"]);
+      expect(document.title).toBe("back in main");
+      expect(updateTitle).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+      vi.advanceTimersByTime(2000);
+      expect(frames.size).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(drawn()).toEqual(["popout", "back in main"]);
+      title("next prompt");
+      runFrames();
+      expect(drawn()).toEqual(["popout", "back in main", "next prompt"]);
+      expect(document.title).toBe("next prompt");
+    });
+
+    it("cancels the frame and fallback on close, including late emulator cleanup", async () => {
+      const { drawn, title, view } = await openTitles();
+      title("vim");
+      view.unload();
+      await tick();
+      expect(frames.size).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+      runFrames();
+      vi.advanceTimersByTime(500);
+      expect(drawn()).toEqual([]);
+    });
+
+    it("calls titleChanged once per change of the shown title", async () => {
+      const { title, updateHeader, view } = await openTitles("animated");
+      const presenter = vi.mocked(TabStatusPresenter).mock.results.at(-1);
+      expect.assert(presenter?.type === "return");
+      const changed = vi.spyOn(presenter.value, "titleChanged");
+      view["state"] = TerminalView.State.DEFAULT;
+      title("compiling");
+      title("done");
+      title("done");
+      runFrames();
+      expect(changed).toHaveBeenCalledOnce();
+      updateHeader.mockClear();
+      title("compiling");
+      title("done");
+      // Saving the layout can read the title that is still on the tab.
+      expect(view.getDisplayText()).toBe("done");
+      runFrames();
+      expect(changed).toHaveBeenCalledOnce();
+      expect(updateHeader).not.toHaveBeenCalled();
+      title("shell");
+      runFrames();
+      expect(changed).toHaveBeenCalledTimes(2);
+    });
+
+    it("uses a synchronous profile redraw to show a pending title", async () => {
+      const { drawn, requestSaveLayout, requestUpdateLayout, title, view } =
+        await openTitles();
+      title("starting");
+      runFrames();
+      title("shell");
+      expect(drawn()).toEqual(["starting"]);
+      expect(frames.size).toBe(1);
+      view["state"] = {
+        ...view["state"],
+        profile: { ...Settings.Profile.DEFAULTS.integrated, name: "Build" },
+      };
+      expect(drawn()).toEqual(["starting", "shell"]);
+      expect(requestUpdateLayout).toHaveBeenCalledOnce();
+      expect(frames.size).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+      runFrames();
+      vi.advanceTimersByTime(2000);
+      expect(drawn()).toEqual(["starting", "shell"]);
+      expect(requestSaveLayout).not.toHaveBeenCalled();
+    });
+  });
+
   it.each(Settings.TAB_STATUSES)(
     "slides a new title in under Animated only, and never the first title a tab is drawn with: %s",
     async (tabStatus) => {
@@ -5303,6 +5881,7 @@ describe("program status on the tab", () => {
 
       // The program names itself: the header is drawn again, with the new title.
       title("vim");
+      runFrames();
       expect(updateHeader).toHaveBeenCalledOnce();
       expect(sliding(), tabStatus).toBe(tabStatus === "animated");
       vi.runAllTimers();
@@ -5310,9 +5889,11 @@ describe("program status on the tab", () => {
 
       // The same title again is no change.
       title("vim");
+      runFrames();
       expect(sliding()).toBe(false);
       // A rename is one.
       title("htop");
+      runFrames();
       expect(sliding(), tabStatus).toBe(tabStatus === "animated");
       vi.runAllTimers();
       expect(sliding()).toBe(false);
@@ -5945,6 +6526,7 @@ describe("program status on the tab", () => {
         if (step % 20 === 0) {
           detect("claude");
         }
+        runFrames();
         vi.advanceTimersByTime(100);
       }
       expect(new Set(drawn())).toEqual(new Set([CLAUDE]));
@@ -5968,6 +6550,7 @@ describe("program status on the tab", () => {
       expect(sliding()).toBe(false);
       // A new title still slides in.
       title("vim");
+      runFrames();
       expect(sliding()).toBe(true);
     });
 
@@ -7986,6 +8569,23 @@ describe("double-clicking a terminal tab title to rename it", () => {
       1,
       3,
     ]);
+  });
+
+  it("shows a new profile name immediately in the open rename dialog while the program title is empty", async () => {
+    const { title, view } = await openTab();
+    view["state"] = {
+      ...view["state"],
+      profile: { ...Settings.Profile.DEFAULTS.integrated, name: "Shell" },
+    };
+    click(title);
+    const { input } = controls();
+    expect(view["rawTitle"]).toBe("");
+    expect(input.placeholder).toBe("Shell");
+    view["state"] = {
+      ...view["state"],
+      profile: { ...Settings.Profile.DEFAULTS.integrated, name: "Build" },
+    };
+    expect(input.placeholder).toBe("Build");
   });
 
   it("submits a trimmed name and restores automatic naming for a blank value", async () => {
