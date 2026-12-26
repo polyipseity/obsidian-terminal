@@ -3191,7 +3191,10 @@ describe("IME composition ordering on Linux and macOS", () => {
         textarea.value.slice(textarea.selectionStart, textarea.selectionEnd),
       ).toBe("copied");
 
-      key("keydown", { key: "Home", keyCode: 36 });
+      const keydown = key("keydown", { key: "Home", keyCode: 36 });
+      // On Linux and Windows the browser would move the caret to the start
+      // after the mapping has run. happy-dom does not.
+      expect(keydown.defaultPrevented).toBe(true);
 
       // The IME replaces what is still selected.
       const { selectionEnd, selectionStart, value } = textarea;
