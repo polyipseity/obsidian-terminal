@@ -68,7 +68,7 @@ import {
 import { DETECTION_REPLY } from "../../../src/terminal/program-status.js";
 import { writePromise } from "../../../src/terminal/utils.js";
 import { Win32InputMode } from "../../../src/terminal/win32-input-mode.js";
-import { tick } from "../../support/helpers.js";
+import { microtasks, tick } from "../../support/helpers.js";
 
 /** What `DragAndDropAddon` reads of the result of `stat`. */
 interface DragAndDropStats {
@@ -7464,6 +7464,11 @@ describe("FollowThemeAddon", () => {
     OTHER_PANE = "rgb(70, 80, 90)",
     // A colour of a syntax that the addon cannot parse, as `color-mix` gives.
     UNREADABLE = "color(srgb 0.1 0.2 0.3)",
+    // The variables of the light theme, after a switch from the dark one.
+    LIGHT_PRIMARY = "rgb(250, 250, 250)",
+    LIGHT_TEXT = "rgb(30, 30, 30)",
+    // The classes Obsidian puts on `body` for its light and dark themes.
+    THEME_CLASSES = ["theme-dark", "theme-light"] as const,
     VARIABLES = [
       "--background-primary",
       "--background-secondary",
@@ -7480,6 +7485,8 @@ describe("FollowThemeAddon", () => {
   /** What a test drives: the addon, its terminal, and the stubbed workspace. */
   interface Bed {
     readonly addon: FollowThemeAddon;
+    /** Calls `app.setAccentColor`, which the addon has patched. */
+    readonly accent: (color: string) => void;
     /** Runs the handlers of the workspace event `name` still registered. */
     readonly fire: (name: string) => void;
     /** Tells the addon that its element moved to the window it is in now. */
@@ -7499,7 +7506,9 @@ describe("FollowThemeAddon", () => {
   // Every addon a test made, disposed after it.
   const addons: FollowThemeAddon[] = [],
     // Every element a test put in the main document, removed after it.
-    placed: HTMLElement[] = [];
+    placed: HTMLElement[] = [],
+    // Every relay to a pop-out window a test started, stopped after it.
+    relays: MutationObserver[] = [];
 
   /** Sets the theme variables of a window on its `body`. */
   function setVariables(
@@ -7548,6 +7557,57 @@ describe("FollowThemeAddon", () => {
       throw new Error("no window of its own for the pop-out");
     }
     return contentDocument;
+  }
+
+  /**
+   * Gives `popout` the classes and `--*` properties of the main window's
+   * `body`, now and after every change to them, as Obsidian does for a pop-out
+   * window: through a `MutationObserver`, so a change reaches the pop-out a
+   * microtask after it was made. Obsidian makes the change and fires
+   * `css-change` at once, so its handlers run before the pop-out has it.
+   */
+  function relayBody(popout: Document): void {
+    const copy = (): void => {
+        const { className, style } = document.body;
+        popout.body.className = className;
+        for (let index = 0; index < style.length; index++) {
+          const name = style.item(index);
+          if (name.startsWith("--")) {
+            popout.body.style.setProperty(name, style.getPropertyValue(name));
+          }
+        }
+      },
+      observer = new MutationObserver(copy);
+    observer.observe(document.body, {
+      attributeFilter: ["class", "style"],
+      attributes: true,
+    });
+    relays.push(observer);
+    copy();
+  }
+
+  /**
+   * Switches the main window to the light theme as `app.changeTheme` does:
+   * its classes and variables change, then `css-change` fires at once.
+   */
+  function switchToLight(bed: Bed): void {
+    setVariables(document.body, {
+      "--background-primary": LIGHT_PRIMARY,
+      "--text-normal": LIGHT_TEXT,
+    });
+    document.body.classList.replace("theme-dark", "theme-light");
+    bed.fire("css-change");
+  }
+
+  /**
+   * A terminal in a pop-out window whose `body` Obsidian relays from the main
+   * window, which is on the dark theme.
+   */
+  function popoutTerminal(options: FollowThemeAddon.Options = {}): Bed {
+    document.body.classList.add("theme-dark");
+    const popout = popoutDocument(pane("").content);
+    relayBody(popout);
+    return createBed(terminalElement(pane("", popout.body).content), options);
   }
 
   /**
@@ -7632,8 +7692,9 @@ describe("FollowThemeAddon", () => {
           return unfollow;
         },
       ),
+      app = { setAccentColor: vi.fn(), workspace: { offref, on } },
       context = {
-        app: { setAccentColor: vi.fn(), workspace: { offref, on } },
+        app,
         language: { value: { t: vi.fn(() => "") } },
       } as unknown as PluginContext,
       terminal = {
@@ -7644,6 +7705,9 @@ describe("FollowThemeAddon", () => {
     addons.push(addon);
     addon.activate(terminal);
     return {
+      accent: (color): void => {
+        app.setAccentColor(color);
+      },
       addon,
       fire: (name): void => {
         for (const handler of [...handlers.values()]) {
@@ -7682,12 +7746,16 @@ describe("FollowThemeAddon", () => {
     for (const addon of addons.splice(0)) {
       addon.dispose();
     }
+    for (const relay of relays.splice(0)) {
+      relay.disconnect();
+    }
     for (const element of placed.splice(0)) {
       element.remove();
     }
     for (const name of VARIABLES) {
       document.body.style.removeProperty(name);
     }
+    document.body.classList.remove(...THEME_CLASSES);
     vi.restoreAllMocks();
   });
 
@@ -8083,6 +8151,43 @@ describe("FollowThemeAddon", () => {
     bed.migrate();
 
     expect(bed.terminal.options.theme?.background).toBe(OTHER_PANE);
+  });
+
+  it("follows a theme switch in a pop-out window once Obsidian relays it there", async () => {
+    const bed = popoutTerminal();
+
+    expect(bed.terminal.options.theme?.background).toBe(PRIMARY);
+
+    switchToLight(bed);
+    await microtasks();
+
+    expect(bed.terminal.options.theme?.background).toBe(LIGHT_PRIMARY);
+    expect(bed.terminal.options.theme?.foreground).toBe(LIGHT_TEXT);
+  });
+
+  it("follows an accent colour in a pop-out window once Obsidian relays it there", async () => {
+    // Bright enough on the dark background to be the cursor.
+    const accent = "rgb(255, 200, 0)",
+      bed = popoutTerminal();
+
+    expect(bed.terminal.options.theme?.cursor).toBe(ACCENT);
+
+    setVariables(document.body, { "--interactive-accent": accent });
+    bed.accent(accent);
+    await microtasks();
+
+    expect(bed.terminal.options.theme?.cursor).toBe(accent);
+  });
+
+  it("writes nothing after dispose for a switch in a pop-out window", async () => {
+    const bed = popoutTerminal(),
+      written = bed.terminal.options.theme;
+
+    switchToLight(bed);
+    bed.addon.dispose();
+    await microtasks();
+
+    expect(bed.terminal.options.theme).toBe(written);
   });
 
   it("falls back when a pane colour cannot be read", () => {
