@@ -71,7 +71,11 @@ import {
 } from "obsidian";
 import { mount, unmount } from "svelte";
 import type { DeepWritable } from "ts-essentials";
-import { whileSettingsHold } from "../experiments.js";
+import {
+  isExperimentEnabled,
+  whileExperimentEnabled,
+  whileSettingsHold,
+} from "../experiments.js";
 import { ensureProgramIcon, removeProgramIcons, tabIconId } from "../icons.js";
 import { BUNDLE } from "../imports.js";
 import {
@@ -690,6 +694,7 @@ export class TerminalView extends ItemView {
   readonly #renameMenus = new WeakSet<Menu>();
   #renameDialog: RenameTerminalModal | null = null;
   #emulator0: TerminalView.EMULATOR | null = null;
+  #startSmoothResize?: (emulator: TerminalView.EMULATOR) => void;
   #historySaveListeners: readonly IDisposable[] = [];
   #find0:
     readonly [ReturnType<typeof FindComponent>, FindComponent$.Props] | null =
@@ -1748,6 +1753,20 @@ export class TerminalView extends ItemView {
       modal?.close();
     });
     this.showTabIconSize();
+    this.register(
+      whileExperimentEnabled(settings, "smoothResize", () => {
+        let stop: ((resume?: boolean) => void) | undefined;
+        this.#startSmoothResize = (emulator) => {
+          stop = emulator.startSmoothResize(emulator.addons.renderer);
+        };
+        if (this.emulator) this.#startSmoothResize(this.emulator);
+        return () => {
+          this.#startSmoothResize = undefined;
+          // A live toggle hands back the final size. A closing view cancels it.
+          stop?.(!isExperimentEnabled(settings.value, "smoothResize"));
+        };
+      }),
+    );
     this.register(whileTabStatusShown(settings, () => this.showTabStatus()));
     this.register(
       whileSettingsHold(
@@ -2306,6 +2325,7 @@ export class TerminalView extends ItemView {
           ),
           { pseudoterminal, terminal, addons } = emulator,
           { disposer, renderer, search } = addons;
+        this.#startSmoothResize?.(emulator);
         /*
          * What the program reports is heard only while Program status is not
          * None: until then nothing of it is on this terminal, so a report is

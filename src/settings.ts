@@ -1021,8 +1021,19 @@ export class SettingTab extends AdvancedSettingTab<Settings> {
 
   /** Every registered experiment with its texts, in registry order. */
   protected experimentRows(): readonly Experiment.Row[] {
-    // One entry per experiment in EXPERIMENTS: its name, effect and risk.
-    return describeExperiments(EXPERIMENTS, {});
+    const { language } = this.context;
+    return describeExperiments(EXPERIMENTS, {
+      smoothResize: {
+        effect: () =>
+          language.value.t(
+            "settings.experimental-features.smoothResize.effect",
+          ),
+        name: () =>
+          language.value.t("settings.experimental-features.smoothResize.name"),
+        risk: () =>
+          language.value.t("settings.experimental-features.smoothResize.risk"),
+      },
+    });
   }
 
   /**

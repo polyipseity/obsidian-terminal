@@ -1280,6 +1280,24 @@ function socketLineReader(socket: Socket): SocketLineReader {
 }
 
 describe("ConPTY control protocol", () => {
+  it("forwards the delegate's resize repaint capability through duplicated references", () => {
+    for (const resizeRepaints of [true, undefined]) {
+      const delegate = { ...pseudoterminal(), resizeRepaints },
+        pty = new RefPsuedoterminal(delegate);
+      expect(pty.resizeRepaints).toBe(resizeRepaints);
+      expect(pty.dup().resizeRepaints).toBe(resizeRepaints);
+    }
+  });
+
+  it("forwards resize signalling through duplicated references", () => {
+    for (const resizeSignalsChange of [true, undefined]) {
+      const delegate = { ...pseudoterminal(), resizeSignalsChange },
+        pty = new RefPsuedoterminal(delegate);
+      expect(pty.resizeSignalsChange).toBe(resizeSignalsChange);
+      expect(pty.dup().resizeSignalsChange).toBe(resizeSignalsChange);
+    }
+  });
+
   it("selects only the explicit ConPTY backend", () => {
     expect(selectWin32Pseudoterminal("conpty")).toBe(ConPtyPseudoterminal);
     expect(selectWin32Pseudoterminal("legacy")).toBe(WindowsPseudoterminal);
@@ -1361,6 +1379,10 @@ describe("ConPTY control protocol", () => {
         win32Backend,
       });
       expect(pty.resizeIsAcknowledged).toBe(win32Backend === "conpty");
+      expect(pty.resizeRepaints).toBe(
+        win32Backend === "conpty" ? true : undefined,
+      );
+      expect(pty).not.toHaveProperty("resizeSignalsChange", true);
       // Only ConPTY reports a console host; it fails with the startup.
       expect(pty.consoleHost === void 0).toBe(win32Backend !== "conpty");
       // Only ConPTY holds output, in the session it delegates to.
@@ -4270,6 +4292,8 @@ describe("Unix pseudoterminal", () => {
           pythonExecutable: "test-python",
         });
       try {
+        expect(pty.resizeSignalsChange).toBe(true);
+        expect(pty).not.toHaveProperty("resizeRepaints");
         const shell = await pty.shell,
           error = Object.assign(new Error(code), { code });
         expect(() => shell.stdin.emit("error", error)).not.toThrow();

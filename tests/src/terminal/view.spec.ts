@@ -4921,6 +4921,8 @@ describe("program status on the tab", () => {
         updateHeader.mock.results.flatMap((result) =>
           result.type === "return" ? [result.value] : [],
         ),
+      stopResize = vi.fn(),
+      startSmoothResize = vi.fn(() => stopResize),
       registered: Handler[] = [],
       register = (key: Handler["key"], run: Handler["run"]): Handler => {
         const handler: Handler = {
@@ -5005,6 +5007,7 @@ describe("program status on the tab", () => {
           }),
           reopen: vi.fn(),
           resize: vi.fn().mockResolvedValue(undefined),
+          startSmoothResize,
           terminal,
         } as unknown as TerminalView.EMULATOR;
       },
@@ -5058,6 +5061,8 @@ describe("program status on the tab", () => {
       registerEvent,
       replay,
       requestSaveLayout,
+      startSmoothResize,
+      stopResize,
       /**
        * What the feature has done and left behind. Asked the same way in
        * every state, so that "nothing" under None is measured with what
@@ -5093,6 +5098,27 @@ describe("program status on the tab", () => {
       workspace,
     };
   }
+
+  it.each([false, true])(
+    "applies Smooth resize to an open terminal and its replacement (initially %s)",
+    async (on) => {
+      const { context, view, startSmoothResize, stopResize } =
+        await openTerminal("none", {
+          settings: { experiments: on ? { smoothResize: true } : {} },
+        });
+      expect(startSmoothResize).toHaveBeenCalledTimes(on ? 1 : 0);
+      if (!on) mutateSettings(context, { experiments: { smoothResize: true } });
+      expect(startSmoothResize).toHaveBeenCalledOnce();
+      mutateSettings(context, { experiments: {} });
+      expect(stopResize).toHaveBeenCalledExactlyOnceWith(true);
+      mutateSettings(context, { experiments: { smoothResize: true } });
+      view["startEmulator"](false);
+      await tick();
+      expect(startSmoothResize).toHaveBeenCalledTimes(3);
+      view.unload();
+      expect(stopResize).toHaveBeenLastCalledWith(false);
+    },
+  );
 
   /** The listeners of the motion: their accessors read Program status itself. */
   function motionListeners(context: TerminalPlugin): number {

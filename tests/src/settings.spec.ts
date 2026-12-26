@@ -1021,11 +1021,17 @@ describe("experimental section", () => {
     expect(section.holder("alpha")?.style.display).toBe("");
   });
 
-  it("registers no experiment: program status on tabs is no longer one", async () => {
-    const { rows, tab } = await drawExperimentalSection(null);
-    expect(EXPERIMENTS).toHaveLength(0);
-    expect(tab.containerEl.childElementCount).toBe(0);
-    expect(rows).toHaveLength(0);
+  it("shows Smooth resize with its effect, risk and feedback link, initially off", async () => {
+    const { row } = await drawExperimentalSection(null),
+      { nameEl, descEl, toggle } = row(0),
+      texts = en.settings["experimental-features"].smoothResize;
+    expect(nameEl.textContent).toBe(texts.name);
+    expect(descEl.textContent).toContain(texts.effect);
+    expect(descEl.textContent).toContain(texts.risk);
+    expect(descEl.querySelector("a")?.href).toBe(
+      "https://github.com/polyipseity/obsidian-terminal/issues",
+    );
+    expect(toggle.getValue()).toBe(false);
   });
 });
 
@@ -2881,15 +2887,12 @@ describe("program icon row", () => {
     }
   });
 
-  it("is no experiment: the Experimental section stays away", async () => {
+  it("keeps the Program icon setting outside the Experimental section", async () => {
     const { tab } = await drawSettingsTab(true);
     try {
       expect(
-        Array.from(
-          tab.containerEl.querySelectorAll("h2"),
-          (h2) => h2.textContent,
-        ),
-      ).not.toContain(en.settings.experimental);
+        tab.containerEl.querySelector('[data-experiment="showProgramIcon"]'),
+      ).toBeNull();
     } finally {
       tab.dispose();
     }
@@ -3170,10 +3173,9 @@ describe("program status row", () => {
         expect(rows.has(name), name).toBe(false);
       }
       expect(containerEl.textContent).not.toContain("These features");
-      // An empty registry draws no Experimental section at all.
       expect(
-        Array.from(containerEl.querySelectorAll("h2"), (h2) => h2.textContent),
-      ).not.toContain(en.settings.experimental);
+        containerEl.querySelector('[data-experiment="tabStatus"]'),
+      ).toBeNull();
     } finally {
       tab.dispose();
     }

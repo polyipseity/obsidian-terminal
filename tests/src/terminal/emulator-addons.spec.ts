@@ -50,6 +50,7 @@ import {
   type PluginContext,
   notice2,
 } from "@polyipseity/obsidian-plugin-library";
+import { readFile } from "node:fs/promises";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { noop } from "ts-essentials";
@@ -60,11 +61,12 @@ import {
   acquireLookup,
   FollowThemeAddon,
   ProgramStatusAddon,
-  type RendererAddon,
+  RendererAddon,
   SynchronizedOutputScrollAddon,
   VaultFileLinksAddon,
 } from "../../../src/terminal/emulator-addons.js";
 import { DETECTION_REPLY } from "../../../src/terminal/program-status.js";
+import { writePromise } from "../../../src/terminal/utils.js";
 import { Win32InputMode } from "../../../src/terminal/win32-input-mode.js";
 import { tick } from "../../support/helpers.js";
 
@@ -236,6 +238,457 @@ const SHIFT_ENTER_MAPPING: Settings.Keymapping = {
   platform: null,
   shift: true,
 };
+
+describe("RendererAddon resize paints", () => {
+  // Browser frame ids are numeric. Fake timers give happy-dom the same contract.
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+  function fixture() {
+    const terminal = new Terminal(),
+      container = document.createElement("div"),
+      canvas = document.createElement("canvas"),
+      setSize = vi.fn((width: number, height: number) => {
+        if (width === canvas.width && height === canvas.height) return;
+        canvas.width = width;
+        canvas.height = height;
+        terminal.refresh(0, terminal.rows - 1);
+      }),
+      device = { _canvas: canvas, _setCanvasDevicePixelDimensions: setSize },
+      event = vi.fn(() => ({ dispose: vi.fn() })),
+      canvasAddon = {
+        activate: vi.fn(),
+        dispose: vi.fn(),
+        clearTextureAtlas: vi.fn(),
+        onAddTextureAtlasCanvas: event,
+        onChangeTextureAtlas: event,
+      },
+      webgl = {
+        ...canvasAddon,
+        onContextLoss: vi.fn((_listener: () => void) => ({ dispose: vi.fn() })),
+        onRemoveTextureAtlasCanvas: event,
+        _renderer: device,
+      },
+      webglSupplier = vi.fn(() => webgl),
+      renderer = new RendererAddon(container, () => canvasAddon, webglSupplier);
+    vi.spyOn(container, "clientWidth", "get").mockReturnValue(100);
+    vi.spyOn(container, "clientHeight", "get").mockReturnValue(80);
+    terminal.open(container);
+    terminal.loadAddon(renderer);
+    vi.advanceTimersByTime(16); // Finish the initial paint queued by open().
+    return { terminal, renderer, device, setSize, webgl, webglSupplier };
+  }
+
+  it.each(["addon-webgl.js", "addon-webgl.mjs"])(
+    "%s exposes the WebGL renderer, its context canvas and its device-size hook",
+    async (bundle) => {
+      const source = await readFile(
+        new URL(import.meta.resolve(`@xterm/addon-webgl/lib/${bundle}`)),
+        "utf8",
+      );
+      expect(source).toContain(".setRenderer(this._renderer)");
+      expect(source).toContain('this._canvas.getContext("webgl2"');
+      expect(source).toContain("this._setCanvasDevicePixelDimensions(");
+    },
+  );
+
+  it("paints in the same task after each clear and restores xterm's method on disable", () => {
+    const { terminal, renderer, device, setSize } = fixture(),
+      paint = vi.fn(),
+      changed = vi.fn();
+    terminal.onRender(paint);
+    renderer.use("webgl");
+    const stop = renderer.watchResize(changed),
+      resized = vi.fn(() => {
+        terminal.refresh(0, terminal.rows - 1);
+      });
+    terminal.onResize(resized);
+    try {
+      expect(changed).toHaveBeenLastCalledWith("webgl");
+      terminal.resize(94, 29);
+      expect(paint).toHaveBeenCalledAfter(resized);
+      paint.mockClear();
+      const request = vi.spyOn(window, "requestAnimationFrame"),
+        cancel = vi.spyOn(window, "cancelAnimationFrame");
+      device._setCanvasDevicePixelDimensions(321, 201);
+      expect(paint).toHaveBeenCalledOnce();
+      expect(request).toHaveBeenCalledOnce();
+      expect(cancel).toHaveBeenCalledExactlyOnceWith(
+        request.mock.results[0]?.value,
+      );
+      expect(cancel).toHaveBeenCalledBefore(paint);
+      device._setCanvasDevicePixelDimensions(321, 201);
+      expect(paint).toHaveBeenCalledOnce();
+      vi.advanceTimersByTime(16);
+      expect(paint).toHaveBeenCalledOnce();
+      stop();
+      expect(device._setCanvasDevicePixelDimensions).toBe(setSize);
+      device._setCanvasDevicePixelDimensions(320, 201);
+      expect(paint).toHaveBeenCalledOnce();
+    } finally {
+      terminal.dispose();
+    }
+  });
+
+  it.each(RendererAddon.RENDERER_OPTIONS)(
+    "paints a grid change in %s before resize returns",
+    (mode) => {
+      const { terminal, renderer } = fixture(),
+        paint = vi.fn(),
+        debouncer = privateObject(renderService(terminal), "_renderDebouncer"),
+        pendingFrame = vi.fn((): unknown =>
+          Reflect.get(debouncer, "_animationFrame"),
+        ),
+        cancel = vi.spyOn(window, "cancelAnimationFrame");
+      renderer.use(mode);
+      const stop = renderer.watchResize(vi.fn());
+      terminal.onResize(pendingFrame);
+      terminal.onRender(paint);
+      try {
+        terminal.resize(92, 26);
+        expect(paint).toHaveBeenCalledOnce();
+        const id: unknown = pendingFrame.mock.results[0]?.value;
+        expect(id).toBeTypeOf("number");
+        expect(cancel).toHaveBeenCalledExactlyOnceWith(id);
+        expect(cancel).toHaveBeenCalledBefore(paint);
+        vi.advanceTimersByTime(16);
+        expect(paint).toHaveBeenCalledOnce();
+      } finally {
+        stop();
+        terminal.dispose();
+      }
+    },
+  );
+
+  it("releases the old canvas hook when a lost WebGL context is replaced", () => {
+    const { terminal, renderer, device, setSize, webgl, webglSupplier } =
+        fixture(),
+      changed = vi.fn(),
+      secondSize = vi.fn(setSize),
+      second = { ...device, _setCanvasDevicePixelDimensions: secondSize },
+      stop = renderer.watchResize(changed);
+    try {
+      renderer.use("webgl");
+      expect(device._setCanvasDevicePixelDimensions).not.toBe(setSize);
+      webglSupplier.mockReturnValueOnce({ ...webgl, _renderer: second });
+      const lost = webgl.onContextLoss.mock.calls[0]?.[0];
+      if (!lost) throw new Error("Missing WebGL context-loss listener");
+      lost();
+      expect(changed.mock.calls).toEqual([["dom"], ["webgl"], ["webgl"]]);
+      expect(device._setCanvasDevicePixelDimensions).toBe(setSize);
+      expect(second._setCanvasDevicePixelDimensions).not.toBe(secondSize);
+    } finally {
+      stop();
+      terminal.dispose();
+    }
+    expect(second._setCanvasDevicePixelDimensions).toBe(secondSize);
+  });
+
+  function frames(win: Window) {
+    const queued = new Map<number, FrameRequestCallback>();
+    let id = 0;
+    vi.spyOn(win, "requestAnimationFrame").mockImplementation((callback) => {
+      queued.set(++id, callback);
+      return id;
+    });
+    const cancel = vi
+      .spyOn(win, "cancelAnimationFrame")
+      .mockImplementation((handle) => {
+        queued.delete(handle);
+      });
+    return {
+      cancel,
+      run: () => {
+        const callbacks = [...queued.values()];
+        queued.clear();
+        for (const callback of callbacks) callback(16);
+      },
+    };
+  }
+
+  it.each([true, false])(
+    "keeps frame IDs in their scheduling window (watching before migration %s)",
+    (watching) => {
+      const { terminal, renderer } = fixture(),
+        frame = document.body.appendChild(document.createElement("iframe")),
+        win = frame.contentWindow,
+        element = terminal.element;
+      if (!win || !element) throw new Error("Missing terminal or pop-out");
+      const old = frames(window),
+        popout = frames(win),
+        unrelated = vi.fn(),
+        paint = vi.fn();
+      terminal.onRender(paint);
+      let stop = watching ? renderer.watchResize(vi.fn()) : noop;
+      try {
+        terminal.refresh(0, 0); // First ID in the old window.
+        const id = win.requestAnimationFrame(unrelated); // Same ID in the pop-out.
+        win.document.body.appendChild(element);
+        terminal.open(win.document.body);
+        if (!watching) stop = renderer.watchResize(vi.fn());
+        terminal.resize(95, 25);
+        expect(paint).toHaveBeenCalledTimes(watching ? 1 : 0);
+        expect(old.cancel.mock.calls).toEqual(watching ? [[id]] : []);
+        expect(popout.cancel).not.toHaveBeenCalledWith(id);
+        old.run();
+        popout.run();
+        expect(paint).toHaveBeenCalledOnce();
+        expect(unrelated).toHaveBeenCalledOnce();
+      } finally {
+        stop();
+        terminal.dispose();
+        frame.remove();
+      }
+    },
+  );
+
+  function privateObject(value: object, key: string): object {
+    const member: unknown = Reflect.get(value, key);
+    if (member === null || typeof member !== "object")
+      throw new Error(`Missing xterm member ${key}`);
+    return member;
+  }
+
+  function renderService(terminal: Terminal): object {
+    return privateObject(privateObject(terminal, "_core"), "_renderService");
+  }
+
+  function failNextRender(terminal: Terminal, failure: Error): void {
+    const debouncer = privateObject(
+      renderService(terminal),
+      "_renderDebouncer",
+    );
+    const render = Object.getOwnPropertyDescriptor(
+      debouncer,
+      "_renderCallback",
+    );
+    if (!render) throw new Error("Missing xterm render callback");
+    Object.defineProperty(debouncer, "_renderCallback", {
+      value: () => {
+        Object.defineProperty(debouncer, "_renderCallback", render);
+        throw failure;
+      },
+    });
+  }
+
+  it("requests a public full-viewport refresh when xterm's queued paint throws", () => {
+    const { terminal, renderer } = fixture(),
+      stop = renderer.watchResize(vi.fn()),
+      refresh = vi.spyOn(terminal, "refresh"),
+      paint = vi.fn(),
+      failure = new Error("paint interrupted");
+    failNextRender(terminal, failure);
+    terminal.onRender(paint);
+    try {
+      terminal.resize(92, 26);
+      expect(refresh).toHaveBeenCalledExactlyOnceWith(0, 25);
+      vi.advanceTimersByTime(16);
+      expect(paint).toHaveBeenCalledOnce();
+    } finally {
+      stop();
+      terminal.dispose();
+    }
+  });
+
+  it("leaves no queued resize paint after a render failure and terminal disposal", () => {
+    const { terminal, renderer } = fixture(),
+      debouncer = privateObject(renderService(terminal), "_renderDebouncer"),
+      afterDispose = vi.fn(),
+      stop = renderer.watchResize(vi.fn()),
+      failure = new Error("render failed"),
+      debug = vi.spyOn(console, "debug").mockImplementation(vi.fn());
+    failNextRender(terminal, failure);
+    terminal.resize(92, 26);
+    stop();
+    terminal.dispose();
+    expect(debug).toHaveBeenCalledWith(failure);
+    Object.defineProperty(debouncer, "_innerRefresh", { value: afterDispose });
+    vi.advanceTimersByTime(100);
+    expect(afterDispose).not.toHaveBeenCalled();
+  });
+
+  it("skips a canvas paint when xterm did not queue a frame", () => {
+    const { terminal, renderer, device } = fixture(),
+      paint = vi.fn(),
+      refresh = vi.spyOn(terminal, "refresh").mockImplementation(noop);
+    renderer.use("webgl");
+    const stop = renderer.watchResize(vi.fn());
+    terminal.onRender(paint);
+    try {
+      device._setCanvasDevicePixelDimensions(321, 201);
+      expect(refresh).toHaveBeenCalledOnce();
+      expect(paint).not.toHaveBeenCalled();
+    } finally {
+      stop();
+      terminal.dispose();
+    }
+  });
+
+  it("leaves a queued paint on xterm's schedule when the pane is paused", () => {
+    const { terminal, renderer } = fixture(),
+      service = renderService(terminal),
+      stop = renderer.watchResize(vi.fn()),
+      paint = vi.fn();
+    terminal.onRender(paint);
+    try {
+      expect(service).toHaveProperty("_isPaused", false);
+      terminal.refresh(0, 0);
+      Reflect.set(service, "_isPaused", true);
+      terminal.resize(91, 24);
+      expect(paint).not.toHaveBeenCalled();
+      Reflect.set(service, "_isPaused", false);
+      vi.advanceTimersByTime(16);
+      expect(paint).toHaveBeenCalledOnce();
+    } finally {
+      stop();
+      terminal.dispose();
+    }
+  });
+
+  it("keeps resized rows buffered until synchronized output ends", async () => {
+    const { terminal, renderer } = fixture(),
+      stop = renderer.watchResize(vi.fn()),
+      paint = vi.fn();
+    terminal.onRender(paint);
+    try {
+      terminal.refresh(0, 0);
+      const begin = writePromise(terminal, "\u001b[?2026h");
+      await vi.advanceTimersByTimeAsync(1);
+      await begin;
+      terminal.resize(93, 25);
+      expect(paint).not.toHaveBeenCalled();
+      const end = writePromise(terminal, "\u001b[?2026l");
+      await vi.advanceTimersByTimeAsync(32);
+      await end;
+      expect(paint).toHaveBeenCalledOnce();
+    } finally {
+      stop();
+      terminal.dispose();
+    }
+  });
+
+  it("tracks the renderer that loaded, including fallback and replacement", () => {
+    const { terminal, renderer, device, setSize, webglSupplier } = fixture(),
+      changed = vi.fn(),
+      stop = renderer.watchResize(changed);
+    try {
+      webglSupplier.mockImplementationOnce(() => {
+        throw new Error("WebGL unavailable");
+      });
+      renderer.use("webgl");
+      renderer.use("webgl");
+      expect(device._setCanvasDevicePixelDimensions).not.toBe(setSize);
+      renderer.use("dom");
+      expect(changed.mock.calls).toEqual([
+        ["dom"],
+        ["canvas"],
+        ["webgl"],
+        ["dom"],
+      ]);
+      expect(device._setCanvasDevicePixelDimensions).toBe(setSize);
+    } finally {
+      stop();
+      terminal.dispose();
+    }
+  });
+
+  it("keeps xterm's queued paint when the WebGL canvas hook is unavailable", () => {
+    const { terminal, renderer, device, setSize } = fixture(),
+      changed = vi.fn();
+    Object.freeze(device);
+    renderer.use("webgl");
+    const stop = renderer.watchResize(changed);
+    try {
+      expect(changed).toHaveBeenLastCalledWith(undefined);
+      expect(device._setCanvasDevicePixelDimensions).toBe(setSize);
+      renderer.use("dom");
+      expect(changed).toHaveBeenLastCalledWith("dom");
+    } finally {
+      stop();
+      terminal.dispose();
+    }
+  });
+
+  it("leaves a terminal without a render service on the ordinary path", () => {
+    const terminal = new Terminal(),
+      renderer = new RendererAddon(
+        document.createElement("div"),
+        vi.fn(),
+        vi.fn(),
+      ),
+      changed = vi.fn();
+    renderer.activate(terminal);
+    renderer.watchResize(changed)();
+    expect(changed).not.toHaveBeenCalled();
+    terminal.dispose();
+  });
+
+  it("removes all resize hooks when the first renderer notification throws", () => {
+    const { terminal, renderer, device, setSize } = fixture(),
+      debouncer = privateObject(renderService(terminal), "_renderDebouncer"),
+      failure = new Error("listener failed"),
+      changed = vi.fn().mockImplementationOnce(() => {
+        throw failure;
+      });
+    renderer.use("webgl");
+    try {
+      expect(() => renderer.watchResize(changed)).toThrow(failure);
+      expect(Object.hasOwn(terminal, "resize")).toBe(false);
+      expect(Object.hasOwn(debouncer, "refresh")).toBe(false);
+      expect(Object.hasOwn(debouncer, "addRefreshCallback")).toBe(false);
+      expect(device._setCanvasDevicePixelDimensions).toBe(setSize);
+      renderer.use("dom");
+      expect(changed).toHaveBeenCalledOnce();
+    } finally {
+      terminal.dispose();
+    }
+  });
+
+  it("removes both render-debouncer hooks when resize watching stops", () => {
+    const { terminal, renderer } = fixture(),
+      debouncer = privateObject(renderService(terminal), "_renderDebouncer"),
+      stop = renderer.watchResize(vi.fn());
+    try {
+      expect(Object.hasOwn(debouncer, "refresh")).toBe(true);
+      expect(Object.hasOwn(debouncer, "addRefreshCallback")).toBe(true);
+      stop();
+      expect(Object.hasOwn(debouncer, "refresh")).toBe(false);
+      expect(Object.hasOwn(debouncer, "addRefreshCallback")).toBe(false);
+    } finally {
+      terminal.dispose();
+    }
+  });
+
+  it("removes both queue hooks when the terminal resize method is read-only", () => {
+    const { terminal, renderer } = fixture(),
+      debouncer = privateObject(renderService(terminal), "_renderDebouncer"),
+      changed = vi.fn(),
+      paint = vi.fn();
+    Object.defineProperty(terminal, "resize", {
+      value: terminal.resize.bind(terminal),
+      writable: false,
+    });
+    terminal.onRender(paint);
+    try {
+      const stop = renderer.watchResize(changed);
+      expect(Object.hasOwn(debouncer, "refresh")).toBe(false);
+      expect(Object.hasOwn(debouncer, "addRefreshCallback")).toBe(false);
+      expect(changed).not.toHaveBeenCalled();
+      terminal.resize(92, 26);
+      expect(terminal.cols).toBe(92);
+      expect(paint).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(16);
+      expect(paint).toHaveBeenCalledOnce();
+      stop();
+    } finally {
+      terminal.dispose();
+    }
+  });
+});
 
 describe("CustomKeyEventHandlerAddon", () => {
   let inputSpy: ReturnType<typeof vi.fn>;
