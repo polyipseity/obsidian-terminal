@@ -1389,6 +1389,57 @@ describe("XtermTerminalEmulator history snapshots", () => {
     return { emulator, terminal, snapshot, serialize };
   }
 
+  it("restores nothing below the prompt after a long command was deleted on Windows", async () => {
+    const prompt = "C:\\V1>";
+    function openConPty(restored?: XtermTerminalEmulator.State) {
+      const exit = Promise.withResolvers<number>(),
+        emulator = new XtermTerminalEmulator(
+          document.createElement("div"),
+          vi.fn((): Pseudoterminal => ({
+            kill: vi.fn(() => {
+              exit.resolve(0);
+            }),
+            // Rows are kept as ConPTY has them while the session runs.
+            onExit: exit.promise,
+            pipe: vi.fn().mockResolvedValue(undefined),
+            win32Backend: "conpty",
+          })),
+          restored,
+          {
+            cols: 20,
+            rows: 6,
+            windowsPty: { backend: "conpty", buildNumber: 26_100 },
+          },
+        );
+      onTestFinished(async () => emulator.close(false));
+      return emulator;
+    }
+    function shown({ buffer, rows }: Terminal): (string | undefined)[] {
+      return Array.from({ length: rows }, (_, y) =>
+        buffer.normal.getLine(y)?.translateToString(true),
+      );
+    }
+    const emulator = openConPty(),
+      { terminal } = emulator;
+    await emulator.pseudoterminal;
+
+    // `cmd.exe` writes three rows, and clears them from the prompt on.
+    await writePromise(
+      terminal,
+      `out\r\n${prompt}\x1b[2;7H${"x".repeat(45)}\x1b[4;12H`,
+    );
+    await writePromise(
+      terminal,
+      "\x1b[2;7H\x1b[K\x1b[3;1H\x1b[K\x1b[E\x1b[K\x1b[2;7H",
+    );
+    expect(terminal.buffer.normal.getLine(3)?.isWrapped).toBe(true);
+
+    const restored = openConPty(emulator.serialize());
+    await restored.pseudoterminal;
+    expect(shown(restored.terminal)).toEqual(["out", prompt, "", "", "", ""]);
+    expect(shown(terminal)).toEqual(shown(restored.terminal));
+  });
+
   it("only walks scrollback for terminals that changed between saves", async () => {
     const idle = open(),
       busy = open();
@@ -2461,6 +2512,106 @@ describe("XtermTerminalEmulator on ConPTY", () => {
       vi.useRealTimers();
       await emulator.close(false);
     }
+  });
+
+  describe("while the pane is dragged", () => {
+    /**
+     * Drag it from 100 to 60 columns. Every other resize of the terminal takes
+     * longer. The PTY's throttle starts after it, so it is not due yet when the
+     * next one is done sooner. Returns whether each call succeeded.
+     */
+    async function drag(
+      resize: (columns: number) => Promise<void>,
+      took: (columns: number, close: () => Promise<void>) => void,
+    ): Promise<readonly boolean[]> {
+      const dimensions = vi.fn(() => ({ cols: 100, rows: 24 })),
+        emulator = conPtyEmulator(dimensions, resize);
+      await emulator.pseudoterminal;
+      let closed: Promise<void> | undefined,
+        slow = false;
+      const close = (): Promise<void> => (closed ??= emulator.close(false)),
+        calls: Promise<boolean>[] = [];
+      vi.useFakeTimers();
+      try {
+        emulator.terminal.onResize(({ cols }) => {
+          took(cols, close);
+          slow = !slow;
+          vi.setSystemTime(Date.now() + (slow ? 15 : 1));
+        });
+        for (let cols = 99; cols >= 60; --cols) {
+          dimensions.mockReturnValue({ cols, rows: 24 });
+          calls.push(
+            emulator.resize().then(
+              () => true,
+              () => false,
+            ),
+          );
+          await vi.advanceTimersByTimeAsync(10);
+        }
+        await vi.advanceTimersByTimeAsync(1_000);
+        return await Promise.all(calls);
+      } finally {
+        vi.useRealTimers();
+        await close();
+      }
+    }
+
+    it("sends ConPTY each size before the terminal takes the next one", async () => {
+      const order: string[] = [],
+        taken: number[] = [];
+      const done = await drag(
+        (columns) => {
+          order.push(`ConPTY ${String(columns)}`);
+          return Promise.resolve();
+        },
+        (columns) => {
+          taken.push(columns);
+          order.push(`terminal ${String(columns)}`);
+        },
+      );
+
+      expect(done).not.toContain(false);
+      expect(taken.at(-1)).toBe(60);
+      expect(order).toEqual(
+        taken.flatMap((columns) => [
+          `terminal ${String(columns)}`,
+          `ConPTY ${String(columns)}`,
+        ]),
+      );
+    });
+
+    it("reports a size that ConPTY refused, though it took the next one", async () => {
+      const sent: number[] = [];
+      const done = await drag((columns) => {
+        sent.push(columns);
+        return sent.length === 2
+          ? Promise.reject(new Error("refused"))
+          : Promise.resolve();
+      }, vi.fn());
+
+      expect(sent.at(-1)).toBe(60);
+      expect(done).toContain(false);
+    });
+
+    // The PTY's throttle is not due until later, and only once.
+    it("sends the last size once when the terminal closes before the PTY's turn", async () => {
+      const sent: number[] = [];
+      await drag(
+        (columns) => {
+          sent.push(columns);
+          return new Promise((resolve) => {
+            self.setTimeout(resolve, columns === 60 ? 300 : 0);
+          });
+        },
+        (columns, close) => {
+          if (columns === 60) {
+            void close();
+          }
+        },
+      );
+
+      expect(sent.filter((columns) => columns === 60)).toHaveLength(1);
+    });
   });
 
   it.each([true, false])(

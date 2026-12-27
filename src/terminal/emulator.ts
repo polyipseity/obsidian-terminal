@@ -507,6 +507,15 @@ export class XtermTerminalEmulator<A> {
           if (epoch === this.#resizeEpoch) {
             if (this.#smoothResize) this.#resizeGrid(columns, rows);
             else this.#conPtyReflow.resize(columns, rows);
+            // ConPTY gets the size now. `resizePTY` has a throttle of its own,
+            // which can run a size later: what ConPTY then writes for this
+            // size would land on the rows of the next one.
+            const pty = this.#readyPTY;
+            this.#conPtyReady =
+              pty?.resize && this.#conPtyReflow.correcting
+                ? Promise.all([this.#conPtyReady, this.#resizeConPty(pty)])
+                : void 0;
+            this.#conPtyReady?.catch(noop);
           }
           resolve();
         } catch (error) {
@@ -535,9 +544,13 @@ export class XtermTerminalEmulator<A> {
             try {
               // The xterm resize lands before the backend resize.
               await xtermReady;
-              const pty = await this.pseudoterminal;
+              const pty = await this.pseudoterminal,
+                sent = this.#conPtyReady;
+              this.#conPtyReady = void 0;
               if (epoch !== this.#resizeEpoch || signal?.aborted) return;
-              if (pty.resize && this.#conPtyReflow.correcting) {
+              if (sent) {
+                await sent;
+              } else if (pty.resize && this.#conPtyReflow.correcting) {
                 await this.#resizeConPty(pty);
               } else if (
                 pty.resize &&
@@ -586,6 +599,8 @@ export class XtermTerminalEmulator<A> {
   readonly #conPtyReflow: ConPtyReflow;
   /** ConPTY resizes, one after another. */
   #conPtyResizes: Promise<void> = Promise.resolve();
+  /** ConPTY's resizes that {@link resizePTY} has not waited for yet. */
+  #conPtyReady?: Promise<unknown>;
   #smoothConPtySizes?: ReturnType<ConPtyReflow["takeSizes"]>;
   #resizePaint?: { flush?: () => void };
   readonly #opening = new AbortController();
@@ -1040,10 +1055,12 @@ export class XtermTerminalEmulator<A> {
 
     const state = deepFreeze({
       columns,
-      data: this.addons.serialize.serialize({
-        excludeAltBuffer: true,
-        excludeModes: true,
-      }),
+      data: this.#conPtyReflow.withoutJoinedBlankRows(() =>
+        this.addons.serialize.serialize({
+          excludeAltBuffer: true,
+          excludeModes: true,
+        }),
+      ),
       rows,
       scrollLine,
     });
