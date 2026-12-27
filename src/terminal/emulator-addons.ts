@@ -2480,6 +2480,243 @@ export namespace RightClickActionAddon {
   export type Action = (typeof ACTIONS)[number];
 }
 
+/** What xterm.js 6.0 uses internally to find the text of an input method. */
+interface CompositionHelper {
+  readonly _compositionPosition: { end: number; start: number };
+  _coreService: {
+    triggerDataEvent(data: string, wasUserInput?: boolean): void;
+  };
+  readonly _dataAlreadySent: string;
+  readonly _isSendingComposition: boolean;
+  _textarea: Pick<HTMLTextAreaElement, "style" | "value">;
+  readonly isComposing: boolean;
+  compositionstart(): void;
+  keydown(event: KeyboardEvent): boolean;
+}
+
+function isCompositionHelper(
+  value: unknown,
+  textarea: HTMLTextAreaElement,
+): value is CompositionHelper {
+  const position = privateMember(value, "_compositionPosition");
+  return (
+    privateMember(value, "_textarea") === textarea &&
+    typeof privateMember(position, "end") === "number" &&
+    typeof privateMember(position, "start") === "number" &&
+    typeof privateMember(
+      privateMember(value, "_coreService"),
+      "triggerDataEvent",
+    ) === "function" &&
+    typeof privateMember(value, "_dataAlreadySent") === "string" &&
+    typeof privateMember(value, "_isSendingComposition") === "boolean" &&
+    typeof privateMember(value, "isComposing") === "boolean" &&
+    typeof privateMember(value, "compositionstart") === "function" &&
+    typeof privateMember(value, "keydown") === "function"
+  );
+}
+
+const SILENT_KEYS: ReadonlySet<string> = new Set([
+  "AltGraph",
+  "AudioVolumeDown",
+  "AudioVolumeMute",
+  "AudioVolumeUp",
+  "Eisu",
+  "HangulMode",
+  "KanjiMode",
+  "Meta",
+  "NumLock",
+]);
+
+/**
+ * Whether a key types nothing, but xterm.js takes it for the end of a
+ * composition. It would send the open text now, and a second time when it ends:
+ * Cmd (xterm.js#6244), the input source keys of a Japanese Mac keyboard
+ * (xterm.js#5778), the key that Windows voice typing sends in the middle of a
+ * sentence (xterm.js#6398), and keys that an input method leaves alone.
+ */
+function isSilentKey(event: KeyboardEvent): boolean {
+  if (SILENT_KEYS.has(event.key)) return true;
+  // Voice typing. Other keys without a name can type, such as Enter from a remote
+  // desktop.
+  // eslint-disable-next-line eslint-comments/no-restricted-disable -- Need to suppress no-deprecated (see below)
+  // eslint-disable-next-line @typescript-eslint/no-deprecated -- Only the code tells this key from others without a name.
+  return event.key === "Unidentified" && event.keyCode === 252;
+}
+
+/**
+ * Let xterm.js send the text of an input method as it is typed: from the
+ * textarea's caret, once, and before xterm.js drops it.
+ *
+ * xterm.js 6.0 sends what was added at the end of the textarea's value. An
+ * input method types at the caret and replaces the selection, and both can be
+ * elsewhere: Cmd+Up on macOS moves the caret to the start, a copy by
+ * right-click replaces the value with the copied text and selects it, and in
+ * screen reader mode the textarea mirrors the input line with its cursor. So
+ * xterm.js does not get to see the text after the caret. The textarea itself is
+ * left alone, because the input method and the screen reader read it too.
+ *
+ * Check this when upgrading xterm.js. The betas of its next version find
+ * compositions at the caret (xterm.js#5698), but not text without one, such as
+ * full-width punctuation. They still send a composition twice after the keys
+ * above and drop an open one on blur.
+ */
+function fixInputMethodText(
+  terminal: Terminal,
+  textarea: HTMLTextAreaElement,
+  platform: string,
+): () => void {
+  const { element } = terminal,
+    helper = privateMember(
+      privateMember(terminal, "_core"),
+      "_compositionHelper",
+    );
+  if (!isCompositionHelper(helper, textarea)) return noop;
+
+  /** The textarea before the input method typed. */
+  let before = { end: 0, start: 0, value: "" },
+    /**
+     * What xterm.js gets to see after text has gone out early, until the next key
+     * or composition.
+     */
+    kept: string | null = null;
+  const remember = (): void => {
+      const { selectionEnd: end, selectionStart: start, value } = textarea;
+      before = { end, start, value };
+      kept = null;
+    },
+    /** Whether xterm.js has text of a composition that it has not sent. */
+    hasText = (): boolean => helper.isComposing || helper._isSendingComposition;
+  const unhook = around(helper, {
+    compositionstart: (next) => (): void => {
+      remember();
+      next.call(helper);
+      watchDrags();
+    },
+    keydown: (next) => (event) => {
+      // The text after a composition stays the same until xterm.js has sent it.
+      if (!hasText()) {
+        remember();
+        return next.call(helper, event);
+      }
+      if (isSilentKey(event)) return false;
+      // Most other keys make xterm.js send the text now. When Obsidian hangs, the
+      // timer that notes the end of the text may not have run, and the timer of an
+      // earlier key may have sent a finished text already or find it later.
+      const { _compositionPosition: position, isComposing } = helper,
+        { start } = position;
+      position.end = helper._textarea.value.length;
+      position.start += helper._dataAlreadySent.length;
+      const result = next.call(helper, event);
+      if (hasText()) position.start = start;
+      else if (!isComposing) kept = before.value.substring(0, before.start);
+      return result;
+    },
+  });
+  helper._textarea = {
+    style: textarea.style,
+    get value(): string {
+      if (kept !== null) return kept;
+      const { selectionEnd, selectionStart, value } = textarea,
+        typed =
+          value !== before.value ||
+          selectionStart !== before.start ||
+          selectionEnd !== before.end,
+        // What is typed replaces the selection.
+        after = before.value.length - (typed ? before.end : before.start);
+      return value.substring(0, value.length - after);
+    },
+  };
+  // xterm.js empties the textarea when it loses the focus and when it pastes, and
+  // fills it with the selection on a right-click. The focus and the click end an
+  // open composition, often without a compositionend, and the text of a finished
+  // one may still wait for xterm.js's timer.
+  const send = (): void => {
+    const { _coreService: service } = helper;
+    // Not as input of the user, which scrolls to the bottom and clears the
+    // selection: the click is about what is shown and selected now.
+    helper._coreService = {
+      triggerDataEvent: (data): void => {
+        // Backspace can have emptied the composition.
+        if (data) service.triggerDataEvent(data);
+      },
+    };
+    try {
+      // A key that xterm.js does not expect in a composition makes it send the
+      // text now.
+      helper.keydown(new KeyboardEvent("keydown"));
+    } finally {
+      helper._coreService = service;
+    }
+    // xterm.js's timer for the last key can still look for what was typed. Let it
+    // find text without a composition, and nothing of one that is sent now.
+    kept = before.value.substring(0, before.start);
+  };
+  // On macOS, a drag from a window in the background puts the input method and the
+  // page out of step, and the page is not told: the next key would replace the open
+  // text, or bring it back behind the dropped path. Give the focus away and take it
+  // back. That ends the composition, and `send` runs on blur. On other systems the
+  // focus goes first.
+  let page = textarea.ownerDocument;
+  const onDragEnter = (): void => {
+      // Never take the focus from another field.
+      if (!helper.isComposing || page.activeElement !== textarea) return;
+      terminal.blur();
+      terminal.focus();
+    },
+    // Listen on the whole page, because the drag can come over another pane first.
+    // The terminal can have moved to another window since its last composition.
+    watchDrags = (): void => {
+      page.removeEventListener("dragenter", onDragEnter, true);
+      if (platform !== "darwin") return;
+      page = textarea.ownerDocument;
+      page.addEventListener("dragenter", onDragEnter, true);
+    },
+    unhookPaste = around(terminal, {
+      paste: (next) => (data) => {
+        if (!helper.isComposing) {
+          send();
+          next.call(terminal, data);
+          return;
+        }
+        // The input method goes on with an open composition after a paste. Leave
+        // it alone, and give xterm.js a value of its own to empty.
+        Object.defineProperty(textarea, "value", {
+          configurable: true,
+          value: textarea.value,
+          writable: true,
+        });
+        try {
+          next.call(terminal, data);
+        } finally {
+          Reflect.deleteProperty(textarea, "value");
+        }
+      },
+    }),
+    onPaste = (event: ClipboardEvent): void => {
+      const text = event.clipboardData?.getData("text/plain");
+      if (!helper.isComposing || text === undefined) {
+        send();
+        return;
+      }
+      // Neither the browser nor xterm.js may change the textarea now.
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      terminal.paste(text);
+    };
+  textarea.addEventListener("blur", send, true);
+  textarea.addEventListener("paste", onPaste, true);
+  element?.addEventListener("contextmenu", send, true);
+  return () => {
+    textarea.removeEventListener("blur", send, true);
+    textarea.removeEventListener("paste", onPaste, true);
+    element?.removeEventListener("contextmenu", send, true);
+    page.removeEventListener("dragenter", onDragEnter, true);
+    unhookPaste();
+    unhook();
+    helper._textarea = textarea;
+  };
+}
+
 /** Key output waiting for xterm to send the text of one IME commit. */
 interface PendingComposition {
   readonly timer: number;
@@ -2525,13 +2762,11 @@ interface PendingComposition {
  * then sends its own key output to the PTY in event order. When a mapping or
  * Option passthrough queues text, cancelling the keydown keeps the textarea
  * from adding its own character or line break to the commit. A mapped arrow
- * key, Home, End, PageUp or PageDown is cancelled even when nothing is pending.
- * Every mapped key puts the textarea's caret at the end before the browser
- * handles it, unless it is passed through or left to Obsidian: xterm sends
- * composed text from there. In screen reader mode the caret stays, because the
- * textarea mirrors the input line there. Known gap in that mode: Cmd or Option
- * with Left or Right moves only the shell's cursor, because that key is
- * cancelled.
+ * key, Home, End, PageUp or PageDown is cancelled even when nothing is pending,
+ * unless it is passed through or left to Obsidian. In screen reader mode it is
+ * not cancelled either if its mapping sends something to the shell: there the
+ * textarea mirrors the input line, and its caret has to move too. xterm does not
+ * need the caret at the end: see `fixInputMethodText`.
  *
  * ConPTY terminals can activate Win32 input mode with `DECSET 9001`. The
  * mode handlers are registered on Windows and honoured only while the
@@ -2900,10 +3135,13 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
     // ahead of queued input.
     if (pending) {
       // xterm reads the committed text from the textarea when its timer runs,
-      // up to the end of the value. Cancelling the keydown suppresses its
+      // with everything typed after it. Cancelling the keydown suppresses its
       // keypress and the textarea's own edit (Enter's line break, a typed
       // character, Backspace), so only the queued output follows the text.
-      event.preventDefault();
+      // A caret key edits nothing, so `#fire` alone decides about cancelling it.
+      if (!CustomKeyEventHandlerAddon.#CARET_KEYS.has(event.key)) {
+        event.preventDefault();
+      }
       pending.inputs.push(data);
     } else {
       terminal.input(data);
@@ -2947,9 +3185,12 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
       this.#pendingCompositions.push(pending);
     };
     textarea.addEventListener("compositionend", onEnd);
-    this.#disposer.push(() => {
-      textarea.removeEventListener("compositionend", onEnd);
-    });
+    this.#disposer.push(
+      () => {
+        textarea.removeEventListener("compositionend", onEnd);
+      },
+      fixInputMethodText(terminal, textarea, this.currentPlatform),
+    );
   }
 
   #registerWin32InputModeHandlers(terminal: Terminal): void {
@@ -3086,18 +3327,19 @@ export class CustomKeyEventHandlerAddon implements ITerminalAddon {
       }
       // No default
     }
-    // xterm.js does not cancel a key that is kept from it. It sends composed
-    // text from the end of the textarea's value as it was when the composition
-    // began, so an IME that composes before that end sends older text instead.
-    if (CustomKeyEventHandlerAddon.#CARET_KEYS.has(event.key)) {
+    // xterm.js does not cancel a key that is kept from it, so the browser would
+    // still move the textarea's caret. Only screen reader mode needs that: there
+    // the textarea mirrors the input line, so its caret follows a key that the
+    // shell gets and stays for every other one.
+    const reachesShell =
+      mapping.action === "sendEscapeSequence" ||
+      mapping.action === "sendHexCode" ||
+      mapping.action === "sendText";
+    if (
+      CustomKeyEventHandlerAddon.#CARET_KEYS.has(event.key) &&
+      !(reachesShell && terminal.options.screenReaderMode)
+    ) {
       event.preventDefault();
-    }
-    // A key without a mapping, such as Cmd+Up on macOS, may have moved the
-    // caret there before this one. Put it back at the end before the browser
-    // handles the key: Shift+Enter adds a line break at the caret.
-    const { textarea } = terminal;
-    if (textarea && !terminal.options.screenReaderMode) {
-      textarea.setSelectionRange(textarea.value.length, textarea.value.length);
     }
     return false;
   }
