@@ -3444,6 +3444,26 @@ describe("IME text and its order with keys", () => {
     expect(sent.mock.calls.flat()).toEqual(["日本"]);
   });
 
+  // A Japanese input method can leave the caret at the start of the text, or a
+  // clause selected.
+  it.each([
+    {
+      copied: "日本",
+      end: 0,
+      name: "the caret at its start, over the same text",
+    },
+    { copied: "ab", end: 2, name: "as much selected as was copied" },
+  ])("sends 日本 composed with $name", ({ copied, end }) => {
+    openTerminal("darwin");
+    selectInTextarea(copied);
+    compose("に", "日本");
+    textarea.setSelectionRange(0, end);
+    composition("compositionend", "日本");
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual(["日本"]);
+  });
+
   it("sends all of an open composition whose caret is at its start on blur", () => {
     openTerminal("darwin");
     selectInTextarea("copied");
@@ -3466,7 +3486,8 @@ describe("IME text and its order with keys", () => {
     expect(sent.mock.calls.flat()).toEqual(["日本語"]);
   });
 
-  // xterm fills the textarea with the selection before its timer runs.
+  // On Linux the menu event comes before xterm's timer, and xterm fills the
+  // textarea with the selection.
   describe.each([
     { finish: (): void => undefined, name: "an open" },
     {
@@ -3487,7 +3508,7 @@ describe("IME text and its order with keys", () => {
     ])(
       "sends it once and keeps the selection of $name",
       ({ length, selected }) => {
-        openTerminal("darwin");
+        openTerminal("linux");
         terminal.write("first\r\nsecond line\r\nthird line");
         vi.runAllTimers();
         compose("ㄱ", "그", "글");
@@ -3501,6 +3522,48 @@ describe("IME text and its order with keys", () => {
         expect(terminal.getSelection()).toBe(selected);
       },
     );
+  });
+
+  // happy-dom has no layout to scroll in: scroll up behind xterm's back.
+  function scrollUp(): Mock<() => void> {
+    const core = privateObject(terminal, "_core"),
+      scrollToBottom = vi.fn<() => void>();
+    Reflect.set(privateObject(core, "buffer"), "ydisp", 0);
+    Reflect.set(core, "scrollToBottom", scrollToBottom);
+    return scrollToBottom;
+  }
+
+  function pasteEvent(text: string): Event {
+    const event = new Event("paste", { bubbles: true, cancelable: true });
+    Reflect.set(event, "clipboardData", { getData: () => text });
+    return event;
+  }
+
+  it.each([
+    {
+      leave: (): void => {
+        textarea.dispatchEvent(new FocusEvent("blur"));
+      },
+      name: "the focus leaves",
+    },
+    { leave: rightClick, name: "a right-click follows" },
+  ])("keeps the view and the selection when $name", ({ leave }) => {
+    openTerminal("linux");
+    terminal.write("shown" + "\r\n".repeat(2 * terminal.rows));
+    vi.runAllTimers();
+    compose("ㄱ", "그", "글");
+    terminal.select(0, 0, "shown".length);
+    const scrollToBottom = scrollUp();
+    leave();
+    vi.runAllTimers();
+    expect(sent.mock.calls.flat()).toEqual(["글"]);
+    expect(scrollToBottom).not.toHaveBeenCalled();
+    expect(terminal.getSelection()).toBe("shown");
+
+    // What is typed next is input of the user again.
+    commit("안");
+    expect(scrollToBottom).toHaveBeenCalled();
+    expect(terminal.hasSelection()).toBe(false);
   });
 
   it("lets xterm move the textarea to the cursor for the input method", () => {
@@ -3518,29 +3581,35 @@ describe("IME text and its order with keys", () => {
         "_compositionHelper",
       );
     expect(Reflect.get(helper, "_textarea")).not.toBe(textarea);
+    // Drags are watched since the first composition.
+    commit("안");
+    sent.mockClear();
     addon.dispose();
 
     expect(Reflect.get(helper, "_textarea")).toBe(textarea);
     expect(Object.keys(helper)).not.toContain("keydown");
+    expect(Object.keys(terminal)).not.toContain("paste");
     commit("ㅇ", "안");
     expect(sent.mock.calls.flat()).toEqual(["안"]);
 
     sent.mockClear();
     compose("ㅎ");
-    rightClick();
     textarea.dispatchEvent(new FocusEvent("blur"));
+    terminal.focus();
+    compose("ㅎ");
+    dragEnter();
+    expect(textarea.value).toBe("ㅎ");
+    rightClick();
     expect(sent).not.toHaveBeenCalled();
+    expect(textarea.dispatchEvent(pasteEvent("pasted"))).toBe(true);
+    expect(sent.mock.calls.flat()).toEqual(["pasted"]);
   });
 
   it("does not scroll down when Cmd is pressed without an open syllable", () => {
     openTerminal("darwin");
     terminal.write("\n".repeat(2 * terminal.rows));
     vi.runAllTimers();
-    // happy-dom has no layout to scroll in: scroll up behind xterm's back.
-    const core = privateObject(terminal, "_core"),
-      scrollToBottom = vi.fn();
-    Reflect.set(privateObject(core, "buffer"), "ydisp", 0);
-    Reflect.set(core, "scrollToBottom", scrollToBottom);
+    const scrollToBottom = scrollUp();
     key("keydown", { key: "Meta", keyCode: 91, metaKey: true });
     expect(scrollToBottom).not.toHaveBeenCalled();
 
@@ -3585,6 +3654,110 @@ describe("IME text and its order with keys", () => {
     expect(sent.mock.calls.flat()).toEqual(["글"]);
   });
 
+  // Obsidian hangs in the next eight: xterm's timers run late. On native Wayland
+  // a composition starts without a keydown.
+  function composeInOneTurn(text: string): void {
+    composition("compositionstart");
+    const { selectionEnd, selectionStart } = textarea;
+    composition("compositionupdate", text);
+    replaceText(text, selectionStart, selectionEnd);
+  }
+
+  it("sends only 안 when the focus leaves in the turn of its first letter", () => {
+    openTerminal("linux");
+    textarea.value = "older";
+    composeInOneTurn("안");
+    textarea.dispatchEvent(new FocusEvent("blur"));
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual(["안"]);
+  });
+
+  it("sends no Backspace after 안 when the focus leaves in its first turn", () => {
+    openTerminal("darwin");
+    textarea.value = "older";
+    imeKey("ㅇ");
+    composeInOneTurn("안");
+    textarea.dispatchEvent(new FocusEvent("blur"));
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual(["안"]);
+  });
+
+  it("sends 。 once when the focus leaves in the turn it was typed in", () => {
+    openTerminal("win32");
+    textarea.value = "older";
+    imeKey("。");
+    replaceText("。", 5, 5);
+    textarea.dispatchEvent(new FocusEvent("blur"));
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual(["。"]);
+  });
+
+  it("sends 안 before Enter when both come in one turn", () => {
+    openTerminal("linux");
+    composeInOneTurn("안");
+    composition("compositionend", "안");
+    key("keydown", enter);
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual(["안", "\r"]);
+  });
+
+  /** 안 in one turn. `then` runs after xterm's timer for the key, before others. */
+  function composeAroundTimer(then: () => void): void {
+    openTerminal("darwin");
+    imeKey("ㅇ");
+    self.setTimeout(then, 0);
+    composeInOneTurn("안");
+    composition("compositionend", "안");
+    vi.runAllTimers();
+  }
+
+  it("sends 안 once when Enter comes after the first of xterm's timers", () => {
+    composeAroundTimer(() => {
+      expect(sent.mock.calls.flat()).toEqual(["안"]);
+      key("keydown", enter);
+    });
+
+    expect(sent.mock.calls.flat().join("")).toBe("안\r");
+  });
+
+  it("sends a digit after 안 when Shift and Enter follow that timer", () => {
+    composeAroundTimer(() => {
+      imeKey("2");
+      replaceText("2", 1, 1);
+      key("keydown", { key: "Shift", keyCode: 16, shiftKey: true });
+      key("keydown", enter);
+    });
+
+    expect(sent.mock.calls.flat()).toEqual(["안", "2", "\r"]);
+  });
+
+  it("sends 안 once when a letter comes before all of xterm's timers", () => {
+    openTerminal("darwin");
+    textarea.value = "older";
+    imeKey("ㅇ");
+    composeInOneTurn("안");
+    composition("compositionend", "안");
+    key("keydown", { key: "x", keyCode: 88 });
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual(["안", "x"]);
+  });
+
+  it("leaves a finished syllable to xterm's timer when Cmd follows", () => {
+    openTerminal("darwin");
+    compose("ㄱ", "그", "글");
+    composition("compositionend", "글");
+    key("keydown", { key: "Meta", keyCode: 91, metaKey: true });
+    expect(sent).not.toHaveBeenCalled();
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual(["글"]);
+  });
+
   it("sends an open syllable when another app takes the focus, then the next", () => {
     openTerminal("darwin");
     commit("커밋");
@@ -3609,18 +3782,207 @@ describe("IME text and its order with keys", () => {
     expect(sent.mock.calls.flat()).toEqual(["한"]);
   });
 
-  it("sends 안 composed after a paste dropped an open syllable", () => {
-    openTerminal("darwin");
-    commit("커밋");
-    textarea.setSelectionRange(0, 0);
-    compose("ㅎ");
-    // Text pasted by the plugin itself, not by a key: xterm empties the textarea
-    // and still takes the syllable for open.
-    terminal.paste("pasted");
-    sent.mockClear();
-    commit("ㅇ", "안");
+  /** Over another pane of the window first, as a drag can come. */
+  function dragEnter(page = document): void {
+    page.body.dispatchEvent(new Event("dragenter", { bubbles: true }));
+  }
 
+  // macOS, a file from a window in the background: the focus stays, and the
+  // browser does not end the composition by itself.
+  it("sends an open syllable when a drag enters, before the dropped path", () => {
+    openTerminal("darwin");
+    terminal.focus();
+    textarea.value = "older";
+    compose("ㅎ", "하");
+    dragEnter();
+    dragEnter();
+    expect(sent.mock.calls.flat()).toEqual(["하"]);
+    expect(textarea.value).toBe("");
+    expect(document.activeElement).toBe(textarea);
+
+    terminal.paste("path");
+    commit("ㄴ", "나");
+    expect(sent.mock.calls.flat()).toEqual(["하", "path", "나"]);
+  });
+
+  it("watches for drags in the window that the terminal has moved to", () => {
+    openTerminal("darwin");
+    commit("안");
+    sent.mockClear();
+    const other = document.implementation.createHTMLDocument();
+    other.body.append(host);
+    terminal.focus();
+    compose("ㅎ", "하");
+    dragEnter();
+    expect(sent).not.toHaveBeenCalled();
+    dragEnter(other);
+    expect(sent.mock.calls.flat()).toEqual(["하"]);
+  });
+
+  it("leaves the focus in another field when a drag enters", () => {
+    openTerminal("darwin");
+    const field = host.appendChild(document.createElement("input"));
+    field.focus();
+    // xterm still takes the terminal for composing.
+    compose("ㅎ", "하");
+    dragEnter();
+    expect(document.activeElement).toBe(field);
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  // There the focus goes before the drag comes.
+  it("leaves an open syllable alone when a drag enters on Linux", () => {
+    openTerminal("linux");
+    terminal.focus();
+    compose("ㅎ", "하");
+    dragEnter();
+    expect(textarea.value).toBe("하");
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  it("leaves the textarea alone when a drag enters without an open syllable", () => {
+    openTerminal("darwin");
+    terminal.focus();
+    commit("한");
+    sent.mockClear();
+    dragEnter();
+    expect(textarea.value).toBe("한");
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  // Edit > Paste in the menu bar, and a paste that had to wait. The input method
+  // goes on with the syllable after both.
+  describe.each([
+    {
+      name: "the plugin",
+      paste: (): void => {
+        terminal.paste("pasted");
+      },
+    },
+    {
+      name: "the browser",
+      paste: (): void => {
+        if (textarea.dispatchEvent(pasteEvent("pasted"))) {
+          replaceText("pasted", textarea.selectionStart, textarea.selectionEnd);
+        }
+      },
+    },
+  ])("when $name pastes", ({ paste }) => {
+    beforeEach(() => {
+      openTerminal("darwin");
+    });
+
+    it("sends a syllable once that goes on after it", () => {
+      compose("ㅎ", "하");
+      paste();
+      expect(textarea.value).toBe("하");
+
+      imeKey("ㄴ", true);
+      composition("compositionupdate", "한");
+      replaceText("한", 0, 1);
+      composition("compositionend", "한");
+      vi.runAllTimers();
+      expect(sent.mock.calls.flat()).toEqual(["pasted", "한"]);
+    });
+
+    it("sends an open syllable when the focus leaves after it", () => {
+      compose("ㅎ", "하");
+      paste();
+      textarea.dispatchEvent(new FocusEvent("blur"));
+      expect(sent.mock.calls.flat()).toEqual(["pasted", "하"]);
+      expect(textarea.value).toBe("");
+    });
+
+    // xterm's timer has not run when the paste comes.
+    it("sends a finished syllable before it", () => {
+      compose("ㅎ", "하");
+      composition("compositionend", "하");
+      paste();
+      textarea.dispatchEvent(new FocusEvent("blur"));
+      vi.runAllTimers();
+      expect(sent.mock.calls.flat()).toEqual(["하", "pasted"]);
+    });
+  });
+
+  it.each([
+    { key: "AltGraph", keyCode: 225, platform: "linux" },
+    { key: "AudioVolumeUp", keyCode: 175, platform: "win32" },
+    { key: "Eisu", keyCode: 0, platform: "darwin" },
+    { key: "HangulMode", keyCode: 21, platform: "win32" },
+    { key: "KanjiMode", keyCode: 0, platform: "darwin" },
+    { key: "NumLock", keyCode: 144, platform: "win32" },
+    { key: "Unidentified", keyCode: 252, platform: "win32" },
+  ])("sends 글 once when $key arrives while it is open", (init) => {
+    openTerminal(init.platform);
+    compose("ㄱ", "그");
+    key("keydown", { ...init, isComposing: true });
+    imeKey("ㄹ", true);
+    replaceText("글", 0, 1);
+    vi.advanceTimersByTime(0);
+    composition("compositionend", "글");
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual(["글"]);
+  });
+
+  // xterm sends the open text at the key, and all of it at the end. On native
+  // Wayland no key tells that the composition goes on.
+  it("sends all of a composition that goes on after another key", () => {
+    openTerminal("linux");
+    compose("ㅎ", "하");
+    key("keydown", { isComposing: true, key: "F13", keyCode: 124 });
+    composition("compositionupdate", "한");
+    replaceText("한", 0, 1);
+    composition("compositionend", "한");
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat().at(-1)).toBe("한");
+  });
+
+  // A remote desktop can send keys without a name. xterm reads their code.
+  it("sends 글 and Enter when an Enter without a name ends it", () => {
+    openTerminal("win32");
+    compose("ㄱ", "그", "글");
+    composition("compositionend", "글");
+    key("keydown", { key: "Unidentified", keyCode: 13 });
+    vi.runAllTimers();
+
+    expect(sent.mock.calls.flat()).toEqual(["글", "\r"]);
+  });
+
+  it("sends nothing when the focus leaves a syllable that Backspace emptied", () => {
+    openTerminal("darwin");
+    compose("ㅎ", "");
+    textarea.dispatchEvent(new FocusEvent("blur"));
+    vi.runAllTimers();
+
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  it("counts what is typed as input again after sending a syllable failed", () => {
+    openTerminal("darwin");
+    const service = privateObject(
+        privateObject(terminal, "_core"),
+        "coreService",
+      ),
+      trigger: unknown = Reflect.get(service, "triggerDataEvent");
+    compose("ㅎ", "하");
+    composition("compositionend", "하");
+    Reflect.set(service, "triggerDataEvent", () => {
+      throw new Error("failed");
+    });
+    expect(() => {
+      terminal.paste("pasted");
+    }).toThrow("failed");
+    Reflect.set(service, "triggerDataEvent", trigger);
+
+    // Input of the user clears the selection.
+    terminal.write("shown");
+    vi.runAllTimers();
+    terminal.select(0, 0, "shown".length);
+    commit("안");
     expect(sent.mock.calls.flat()).toEqual(["안"]);
+    expect(terminal.hasSelection()).toBe(false);
   });
 
   it("sends only 글 when Cmd alone is pressed before its last letter", () => {
@@ -3658,6 +4020,18 @@ describe("IME text and its order with keys", () => {
       expect(sent.mock.calls.flat()).toEqual(["안", "녕"]);
       expect(textarea.value).toBe("git 안녕push");
       expect(textarea.selectionStart).toBe(6);
+    });
+
+    it("sends 안 when the caret moves away and a key follows in the same turn", () => {
+      compose("ㅇ", "아", "안");
+      composition("compositionend", "안");
+      key("keydown", { key: "ArrowLeft", metaKey: true });
+      textarea.setSelectionRange(0, 0);
+      key("keydown", { key: "Escape", keyCode: 27 });
+      vi.runAllTimers();
+
+      // xterm handles Escape at once. The output of Cmd+Left waits for its turn.
+      expect(sent.mock.calls.flat()).toEqual(["안", "\x1b", "\x01"]);
     });
 
     it("sends 。 typed inside the line without a composition", () => {
