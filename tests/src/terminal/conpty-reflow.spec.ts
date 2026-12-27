@@ -2282,22 +2282,28 @@ describe("ConPtyReflow with a long command at the prompt", () => {
     },
   );
 
-  it("gives the cursor its cell on a row without text", async () => {
-    const terminal = conPtyTerminal(20, 5),
-      reflow = new ConPtyReflow(terminal);
-    reflow.active = true;
-    try {
-      await write(terminal, "\x1b[2;16H");
+  it.each([
+    { how: "after one move", moves: "\x1b[2;16H" },
+    { how: "after a move to its start", moves: "\x1b[2;1H\x1b[2;16H" },
+  ])(
+    "gives the cursor its cell on a row without text $how",
+    async ({ moves }) => {
+      const terminal = conPtyTerminal(20, 5),
+        reflow = new ConPtyReflow(terminal);
+      reflow.active = true;
+      try {
+        await write(terminal, moves);
 
-      // ConPTY rewraps the 16 columns up to its cursor to two rows.
-      expect(reflow.resize(10, 5)).toMatchObject({ conPtyCursorY: 2 });
-      const { normal } = terminal.buffer;
-      expect([normal.cursorX, normal.cursorY]).toEqual([5, 2]);
-    } finally {
-      reflow.dispose();
-      terminal.dispose();
-    }
-  });
+        // ConPTY rewraps the 16 columns up to its cursor to two rows.
+        expect(reflow.resize(10, 5)).toMatchObject({ conPtyCursorY: 2 });
+        const { normal } = terminal.buffer;
+        expect([normal.cursorX, normal.cursorY]).toEqual([5, 2]);
+      } finally {
+        reflow.dispose();
+        terminal.dispose();
+      }
+    },
+  );
 
   it.each([
     {
