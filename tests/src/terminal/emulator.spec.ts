@@ -1389,6 +1389,57 @@ describe("XtermTerminalEmulator history snapshots", () => {
     return { emulator, terminal, snapshot, serialize };
   }
 
+  it("restores nothing below the prompt after a long command was deleted on Windows", async () => {
+    const prompt = "C:\\V1>";
+    function openConPty(restored?: XtermTerminalEmulator.State) {
+      const exit = Promise.withResolvers<number>(),
+        emulator = new XtermTerminalEmulator(
+          document.createElement("div"),
+          vi.fn((): Pseudoterminal => ({
+            kill: vi.fn(() => {
+              exit.resolve(0);
+            }),
+            // Rows are kept as ConPTY has them while the session runs.
+            onExit: exit.promise,
+            pipe: vi.fn().mockResolvedValue(undefined),
+            win32Backend: "conpty",
+          })),
+          restored,
+          {
+            cols: 20,
+            rows: 6,
+            windowsPty: { backend: "conpty", buildNumber: 26_100 },
+          },
+        );
+      onTestFinished(async () => emulator.close(false));
+      return emulator;
+    }
+    function shown({ buffer, rows }: Terminal): (string | undefined)[] {
+      return Array.from({ length: rows }, (_, y) =>
+        buffer.normal.getLine(y)?.translateToString(true),
+      );
+    }
+    const emulator = openConPty(),
+      { terminal } = emulator;
+    await emulator.pseudoterminal;
+
+    // `cmd.exe` writes three rows, and clears them from the prompt on.
+    await writePromise(
+      terminal,
+      `out\r\n${prompt}\x1b[2;7H${"x".repeat(45)}\x1b[4;12H`,
+    );
+    await writePromise(
+      terminal,
+      "\x1b[2;7H\x1b[K\x1b[3;1H\x1b[K\x1b[E\x1b[K\x1b[2;7H",
+    );
+    expect(terminal.buffer.normal.getLine(3)?.isWrapped).toBe(true);
+
+    const restored = openConPty(emulator.serialize());
+    await restored.pseudoterminal;
+    expect(shown(restored.terminal)).toEqual(["out", prompt, "", "", "", ""]);
+    expect(shown(terminal)).toEqual(shown(restored.terminal));
+  });
+
   it("only walks scrollback for terminals that changed between saves", async () => {
     const idle = open(),
       busy = open();

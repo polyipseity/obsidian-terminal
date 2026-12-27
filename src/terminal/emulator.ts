@@ -1040,10 +1040,12 @@ export class XtermTerminalEmulator<A> {
 
     const state = deepFreeze({
       columns,
-      data: this.addons.serialize.serialize({
-        excludeAltBuffer: true,
-        excludeModes: true,
-      }),
+      data: this.#conPtyReflow.withoutJoinedBlankRows(() =>
+        this.addons.serialize.serialize({
+          excludeAltBuffer: true,
+          excludeModes: true,
+        }),
+      ),
       rows,
       scrollLine,
     });

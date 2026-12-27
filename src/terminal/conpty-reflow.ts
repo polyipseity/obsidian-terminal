@@ -27,9 +27,16 @@
  * scrollback, with ConPTY's line in their place: the whole line stays above
  * the repaint, and the rest ConPTY kept shows once more below it.
  *
- * Moving the viewport needs xterm.js internals: `_core._bufferService` and its
- * normal buffer. Each is checked before use, and the plain resize runs when
- * one is missing.
+ * ConPTY also reflows the line its cursor is on. xterm.js leaves that line to
+ * the shell, which writes it again: `cmd.exe` and PowerShell on ConPTY's rows,
+ * so when a long command takes more rows there than here, it lands on the lines
+ * above it. Where the cursor was placed by row and column, as those two do,
+ * xterm.js reflows its line as well. Programs that go up from the cursor by the
+ * rows they wrote, as Bash does, need their line the way they left it.
+ *
+ * This needs xterm.js internals: `_core._bufferService` with its normal buffer,
+ * `_core.optionsService` and `_core.coreService`. Each is checked before use,
+ * and a resize goes without what a missing one is for.
  */
 import type {
   IBuffer,
@@ -170,15 +177,24 @@ export function reflowConPtyScreen(
   return reflowScreen(screen, columns, rows).screen;
 }
 
-/**
- * {@link reflowConPtyScreen}, and whether text below the cursor dropped off the
- * bottom: ConPTY keeps the cursor's row on the screen before any text below it.
- */
+/** ConPTY's screen after a resize. */
+interface ReflowedScreen {
+  readonly screen: ConPtyScreen;
+  /**
+   * Text below the cursor dropped off the bottom: ConPTY keeps the cursor's
+   * row on the screen before any text below it.
+   */
+  readonly cut: boolean;
+  /** Rows of the cursor's line above the cursor, those off the top included. */
+  readonly lineRows: number;
+}
+
+/** {@link reflowConPtyScreen}, and what became of the text at the cursor. */
 function reflowScreen(
   screen: ConPtyScreen,
   columns: number,
   rows: number,
-): { readonly screen: ConPtyScreen; readonly cut: boolean } {
+): ReflowedScreen {
   const oldColumns = screen.columns,
     oldRows = screen.rows,
     cursorX = clamp(screen.cursorX, 0, oldColumns - 1),
@@ -202,10 +218,15 @@ function reflowScreen(
     newYLimit = Infinity,
     newCursorX = 0,
     newCursorY = 0,
+    lineY = 0,
+    lineRows = 0,
     cut = false,
     oldY = 0;
   for (; oldY < oldHeight && newY < newYLimit; ++oldY) {
     const oldRow = oldRows[oldY] ?? blankRow();
+    if (oldRows[oldY - 1]?.wrapForced !== true) {
+      lineY = newY;
+    }
     let limit = measureRight(oldRow, oldColumns);
     if (oldY === cursorY) {
       limit = Math.max(limit, cursorX + 1);
@@ -220,7 +241,7 @@ function reflowScreen(
       if (newY >= rows && newX === 0) {
         // Never write over the cursor's row.
         if (newY >= newYLimit) {
-          cut = true;
+          cut = textEnd(oldRow) > oldX;
           break;
         }
         newRows[newY % rows] = blankRow();
@@ -236,6 +257,7 @@ function reflowScreen(
       if (oldY === cursorY && cursorX >= oldX) {
         newCursorX = Math.min(cursorX - oldX + newX, columns - 1);
         newCursorY = newY;
+        lineRows = newY - lineY;
         newYLimit = newY + rows;
       }
       oldX = sourceEnd;
@@ -256,7 +278,8 @@ function reflowScreen(
   }
   const rotated = [...newRows.slice(firstRow), ...newRows.slice(0, firstRow)];
   return {
-    cut: cut || oldY < oldHeight,
+    cut: cut || oldRows.slice(oldY).some((row) => textEnd(row) > 0),
+    lineRows,
     screen: {
       columns,
       cursorX: newCursorX,
@@ -268,6 +291,11 @@ function reflowScreen(
       })),
     },
   };
+}
+
+/** Whether ConPTY drops a cell with these characters at the end of a line. */
+function isBlank(chars: string): boolean {
+  return chars === "" || chars === " ";
 }
 
 /**
@@ -300,7 +328,7 @@ export function readConPtyScreen(
         const chars = cell.getChars();
         lastEmpty = chars === "";
         glyphs.push({
-          blank: chars === "" || chars === " ",
+          blank: isBlank(chars),
           width: width === 2 ? 2 : 1,
         });
       }
@@ -344,10 +372,12 @@ interface XtermLines {
 interface XtermBuffer {
   ybase: number;
   ydisp: number;
+  x: number;
   y: number;
   savedY: number;
   readonly lines: XtermLines;
-  getNullCell: () => unknown;
+  getNullCell: (attributes?: unknown) => unknown;
+  getWhitespaceCell: (attributes?: unknown) => unknown;
 }
 
 interface XtermBufferService {
@@ -376,9 +406,11 @@ function isXtermBuffer(value: unknown): value is XtermBuffer {
   return (
     typeof property(value, "ybase") === "number" &&
     typeof property(value, "ydisp") === "number" &&
+    typeof property(value, "x") === "number" &&
     typeof property(value, "y") === "number" &&
     typeof property(value, "savedY") === "number" &&
     typeof property(value, "getNullCell") === "function" &&
+    typeof property(value, "getWhitespaceCell") === "function" &&
     isXtermLines(property(value, "lines"))
   );
 }
@@ -401,14 +433,37 @@ function bufferService(terminal: Terminal): XtermBufferService | undefined {
   return isXtermBufferService(service) ? service : void 0;
 }
 
-/** A row that holds nothing: no text and not part of a wrapped line. */
-function isEmptyLine(line: unknown): boolean {
+interface XtermOptions {
+  reflowCursorLine: boolean;
+}
+
+function isXtermOptions(value: unknown): value is XtermOptions {
+  return typeof property(value, "reflowCursorLine") === "boolean";
+}
+
+/**
+ * The options as xterm.js's buffer reads them, or `undefined` when their shape
+ * is not known. Changing one through `terminal.options` instead makes the
+ * renderer start over.
+ */
+function xtermOptions(terminal: Terminal): XtermOptions | undefined {
+  const service = property(property(terminal, "_core"), "optionsService"),
+    options = property(service, "rawOptions");
+  return isXtermOptions(options) ? options : void 0;
+}
+
+/** A row without text. */
+function isBlankLine(line: unknown): boolean {
   const getTrimmedLength = property(line, "getTrimmedLength");
   return (
-    property(line, "isWrapped") === false &&
     typeof getTrimmedLength === "function" &&
     Reflect.apply(getTrimmedLength, line, []) === 0
   );
+}
+
+/** A row that holds nothing: no text and not part of a wrapped line. */
+function isEmptyLine(line: unknown): boolean {
+  return property(line, "isWrapped") === false && isBlankLine(line);
 }
 
 /**
@@ -463,9 +518,34 @@ function shiftViewport(
   return 0 - moved;
 }
 
+/** What a row of the terminal holds, spaces included. */
+function rowText(buffer: IBuffer, y: number): string {
+  return buffer.getLine(y)?.translateToString(true) ?? "";
+}
+
 /** Whether a row of the terminal holds anything, spaces included. */
 function hasText(buffer: IBuffer, y: number): boolean {
-  return (buffer.getLine(y)?.translateToString(true) ?? "") !== "";
+  return rowText(buffer, y) !== "";
+}
+
+/** The last row that holds anything, or -1. */
+function lastTextRow(buffer: IBuffer): number {
+  let y = buffer.length - 1;
+  while (y >= 0 && !hasText(buffer, y)) {
+    --y;
+  }
+  return y;
+}
+
+/** The last row of the line the cursor is on. */
+function cursorLineEnd(buffer: IBuffer): number {
+  let y = buffer.baseY + buffer.cursorY;
+  // Stop at the last row: past the end of a full buffer, `getLine` starts over
+  // at the top, and this would never end when one line fills the whole buffer.
+  while (y + 1 < buffer.length && buffer.getLine(y + 1)?.isWrapped === true) {
+    ++y;
+  }
+  return y;
 }
 
 /** The text after the line the cursor is on, which xterm.js reflows too. */
@@ -483,20 +563,9 @@ interface TextBelowCursor {
  * The cursor's own line is not reflowed unless `reflowCursorLine` is set.
  */
 function textBelowCursor(buffer: IBuffer): TextBelowCursor | undefined {
-  const cursor = buffer.baseY + buffer.cursorY;
-  let end = cursor;
-  // Stop at the last row: past the end of a full buffer, `getLine` starts over
-  // at the top, and this would never end when one line fills the whole buffer.
-  while (
-    end + 1 < buffer.length &&
-    buffer.getLine(end + 1)?.isWrapped === true
-  ) {
-    ++end;
-  }
-  let last = buffer.length - 1;
-  while (last > end && !hasText(buffer, last)) {
-    --last;
-  }
+  const cursor = buffer.baseY + buffer.cursorY,
+    end = cursorLineEnd(buffer),
+    last = lastTextRow(buffer);
   let lines = 0;
   for (let y = end + 1; y <= last; ++y) {
     if (buffer.getLine(y)?.isWrapped === false) {
@@ -514,16 +583,38 @@ function cursorRowAbove(
   buffer: IBuffer,
   below: TextBelowCursor,
 ): number | undefined {
-  let y = buffer.length - 1;
-  while (y >= 0 && !hasText(buffer, y)) {
-    --y;
-  }
-  for (let lines = 0; y >= 0; --y) {
+  for (let y = lastTextRow(buffer), lines = 0; y >= 0; --y) {
     if (buffer.getLine(y)?.isWrapped === false && ++lines === below.lines) {
       return y - 1 - below.rows - buffer.baseY;
     }
   }
   return void 0;
+}
+
+/** Rows of a line above its row `row` of the screen, from buffer row `top` on. */
+function lineRowsAbove(buffer: IBuffer, row: number, top = 0): number {
+  const end = buffer.baseY + row;
+  let y = end;
+  while (y > top && buffer.getLine(y)?.isWrapped === true) {
+    --y;
+  }
+  return end - y;
+}
+
+/** The same for ConPTY's cursor on its screen, whose top row starts a line. */
+function conPtyLineRowsAboveCursor({ cursorY, rows }: ConPtyScreen): number {
+  let y = cursorY;
+  while (rows[y - 1]?.wrapForced === true) {
+    --y;
+  }
+  return cursorY - y;
+}
+
+/** Whether the cursor's line takes more than one row. */
+function cursorLineWraps({ cursorY, rows }: ConPtyScreen): boolean {
+  return (
+    rows[cursorY]?.wrapForced === true || rows[cursorY - 1]?.wrapForced === true
+  );
 }
 
 /** The column after the last glyph of `row` that is not blank. */
@@ -537,6 +628,26 @@ function textEnd(row: ConPtyRow): number {
     }
   }
   return end;
+}
+
+/**
+ * The screen with a cursor past the end of its line moved back onto the last
+ * glyph, so that the line is reflowed without a cell for the cursor.
+ */
+function cursorOnText(screen: ConPtyScreen): ConPtyScreen {
+  const { cursorX, cursorY, rows } = screen,
+    row = rows[cursorY];
+  if (!row || row.wrapForced || cursorX < textEnd(row)) {
+    return screen;
+  }
+  let y = cursorY,
+    end = textEnd(row);
+  while (end === 0 && rows[y - 1]?.wrapForced === true) {
+    // The text fills its last row, and the cursor stands on the next one.
+    const above = rows[--y];
+    end = above ? textEnd(above) : 0;
+  }
+  return end > 0 ? { ...screen, cursorX: end - 1, cursorY: y } : screen;
 }
 
 /**
@@ -568,6 +679,7 @@ function topLineMismatch(conPty: ConPtyScreen, shown: ConPtyScreen): number {
 
 interface XtermLine {
   isWrapped: boolean;
+  readonly replaceCells: (start: number, end: number, cell: unknown) => void;
   readonly clone: () => unknown;
   readonly copyCellsFrom: (
     source: XtermLine,
@@ -581,9 +693,176 @@ interface XtermLine {
 function isXtermLine(value: unknown): value is XtermLine {
   return (
     typeof property(value, "isWrapped") === "boolean" &&
+    typeof property(value, "replaceCells") === "function" &&
     typeof property(value, "clone") === "function" &&
     typeof property(value, "copyCellsFrom") === "function"
   );
+}
+
+/**
+ * End a row after its text, as ConPTY does to reflow it: without the spaces
+ * PowerShell clears deleted text with, but with at least `cells` cells. Returns
+ * how many it has then. The cells after that hold nothing but their colors.
+ */
+function trimRow(
+  buffer: IBuffer,
+  internal: XtermBuffer,
+  y: number,
+  cells: number,
+): number | undefined {
+  const row = buffer.getLine(y),
+    line = internal.lines.get(y);
+  if (!row || !isXtermLine(line)) {
+    return void 0;
+  }
+  let text = row.length;
+  while (text > 0) {
+    const cell = row.getCell(text - 1);
+    if (cell?.getWidth() !== 1 || !isBlank(cell.getChars())) {
+      break;
+    }
+    --text;
+  }
+  const end = clamp(cells, text, row.length);
+  if (end > text) {
+    // The spaces before this one stay as they are.
+    const last = internal.getWhitespaceCell(row.getCell(end - 1));
+    line.replaceCells(end - 1, end, last);
+  }
+  for (let x = end; x < row.length; ++x) {
+    line.replaceCells(x, x + 1, internal.getNullCell(row.getCell(x)));
+  }
+  return end;
+}
+
+/**
+ * How many cells a row keeps at least when it is trimmed. ConPTY gives a blank
+ * row at the end of a line a row of its own, also when the text before it fills
+ * the new rows exactly; xterm.js does if it holds a cell. That matters when
+ * there is text below it.
+ */
+function minCells(line: XtermLine, textBelow: boolean): number {
+  return textBelow && line.isWrapped ? 1 : 0;
+}
+
+/**
+ * {@link trimRow} for the cursor's line: it ends after its text, or after the
+ * cursor's cell when the cursor stands past the text and `cursorCell` is set.
+ * Blank rows after that leave the line, as they could push its text out of a
+ * full buffer; {@link joinBlankRows} takes them back.
+ */
+function trimCursorLine(
+  buffer: IBuffer,
+  internal: XtermBuffer,
+  cursorCell: boolean,
+): void {
+  let y = cursorLineEnd(buffer);
+  const textBelow = lastTextRow(buffer) > y,
+    cursor = buffer.baseY + buffer.cursorY;
+  for (; ; --y) {
+    const line = internal.lines.get(y);
+    if (!isXtermLine(line)) {
+      return;
+    }
+    const cells = cursorCell && y === cursor ? buffer.cursorX + 1 : 0,
+      end = trimRow(
+        buffer,
+        internal,
+        y,
+        Math.max(cells, minCells(line, textBelow)),
+      );
+    if (end !== 0 || !line.isWrapped) {
+      return;
+    }
+    line.isWrapped = false;
+  }
+}
+
+/** Whether the rows below the cursor's line hold nothing but spaces. */
+function blankBelowCursor(buffer: IBuffer): boolean {
+  const end = cursorLineEnd(buffer);
+  let y = lastTextRow(buffer);
+  while (y > end && !/[^ ]/u.test(rowText(buffer, y))) {
+    --y;
+  }
+  return y <= end;
+}
+
+/**
+ * {@link trimRow} for the rows below the cursor's line. PowerShell fills the
+ * rows of a menu up with spaces, and Windows PowerShell writes spaces over a
+ * menu it closes. Blank rows at the end leave their line, as xterm.js adds and
+ * takes away rows for a longer one; {@link joinBlankRows} takes them back.
+ */
+function trimRowsBelow(buffer: IBuffer, internal: XtermBuffer): void {
+  const end = cursorLineEnd(buffer);
+  let atEnd = true,
+    goesOn = false;
+  for (let y = buffer.length - 1; y > end; --y) {
+    const line = internal.lines.get(y);
+    if (!isXtermLine(line)) {
+      return;
+    }
+    // A row that goes on in the next one is full, also on ConPTY.
+    atEnd =
+      !goesOn &&
+      trimRow(buffer, internal, y, minCells(line, !atEnd)) === 0 &&
+      atEnd;
+    if (atEnd) {
+      line.isWrapped = false;
+    }
+    goesOn = line.isWrapped;
+  }
+}
+
+/**
+ * Resize with xterm.js reflowing the cursor's line too, as ConPTY does, and
+ * return the first row of that line, or -1 when it is no longer in the buffer.
+ * `cursorCell` is {@link trimCursorLine}'s.
+ */
+function resizeWithCursorLine(
+  terminal: Terminal,
+  internal: XtermBuffer,
+  options: XtermOptions,
+  columns: number,
+  rows: number,
+  cursorCell: boolean,
+): number {
+  const { normal } = terminal.buffer,
+    { reflowCursorLine } = options,
+    first = internal.lines.get(
+      normal.baseY + normal.cursorY - lineRowsAbove(normal, normal.cursorY),
+    );
+  trimCursorLine(normal, internal, cursorCell);
+  // xterm.js drops rows below its cursor as if they were blank.
+  internal.y = lastTextRow(normal) - internal.ybase;
+  options.reflowCursorLine = true;
+  try {
+    terminal.resize(columns, rows);
+  } finally {
+    options.reflowCursorLine = reflowCursorLine;
+  }
+  // xterm.js adds and drops rows after the first one of a line.
+  let start = internal.lines.length - 1;
+  while (start >= 0 && internal.lines.get(start) !== first) {
+    --start;
+  }
+  return start;
+}
+
+/** Join the blank rows after the last text to a line where ConPTY's are. */
+function joinBlankRows(
+  buffer: IBuffer,
+  internal: XtermBuffer,
+  { rows }: ConPtyScreen,
+): void {
+  const { ybase } = internal;
+  for (let y = lastTextRow(buffer) + 1 - ybase; y < rows.length; ++y) {
+    const line = internal.lines.get(ybase + y);
+    if (rows[y - 1]?.wrapForced === true && isXtermLine(line)) {
+      line.isWrapped = true;
+    }
+  }
 }
 
 /** A cell of the terminal: a copy of its row, and its column there. */
@@ -624,8 +903,7 @@ function firstLineCells(
       if (cell?.getWidth() !== 1) {
         return void 0;
       }
-      const chars = cell.getChars();
-      cells.push({ blank: chars === "" || chars === " ", x, y });
+      cells.push({ blank: isBlank(cell.getChars()), x, y });
     }
   }
   while (cells.at(-1)?.blank === true) {
@@ -738,6 +1016,47 @@ interface Carried {
   readonly writes: number;
 }
 
+/** A place in a line of the terminal. */
+interface LinePlace {
+  /** The first row of the line on the screen. */
+  readonly line: XtermLine | undefined;
+  /** The cells before the place, from that row on. */
+  readonly cells: number;
+}
+
+/** Where a move by row and column put the cursor. */
+interface PlacedCursor extends LinePlace {
+  /** The fewest cells before such a move on that line: the prompt's length. */
+  readonly start: number;
+  /**
+   * The first such move on that line went to where the cursor stood already,
+   * behind the prompt: the program edits the line from there on.
+   */
+  readonly edited: boolean;
+  /** This move went further than that, so to typed text or behind it. */
+  readonly typed: boolean;
+  /** The program hid the cursor for this move or for one before it. */
+  readonly hidden: boolean;
+}
+
+/** Rows that an erase from the cursor on is about to take out of their line. */
+interface ClearedRows {
+  /** The cursor's row for it. */
+  readonly row: XtermLine;
+  readonly rows: readonly XtermLine[];
+}
+
+/** Whether the cursor is hidden, or `true` when xterm.js does not tell. */
+function cursorHidden(terminal: Terminal): boolean {
+  const service = property(property(terminal, "_core"), "coreService");
+  return property(service, "isCursorHidden") !== false;
+}
+
+/** A row or column of a cursor move, counted from 0; the move counts from 1. */
+function moveTarget(parameter: unknown, count: number): number {
+  return clamp(typeof parameter === "number" ? parameter : 1, 1, count) - 1;
+}
+
 /** What {@link ConPtyReflow.resize} did, for tests and diagnostics. */
 export interface ConPtyReflowResult {
   /** The cursor row ConPTY has after the resize, or `undefined` if unknown. */
@@ -758,12 +1077,28 @@ export interface ConPtyReflowResult {
  * row from xterm.js instead. xterm.js still shows the whole of a line whose
  * start ConPTY already dropped off the top; if output changed those rows, the
  * next resize can end rows off.
+ *
+ * It watches cursor moves to know how the program finds its line again after a
+ * resize: by ConPTY's rows when the last move named a row and a column, as at
+ * the prompts of `cmd.exe` and PowerShell, or from the cursor up.
+ *
+ * It also keeps a line in one piece when the shell clears its later rows, as
+ * ConPTY does. xterm.js starts a new line at a row that is cleared whole.
  */
 export class ConPtyReflow {
   #active = false;
-  #writeListener: IDisposable | undefined;
+  #listeners: readonly IDisposable[] = [];
   #carried: Carried | undefined;
   #writes = 0;
+  /** The program's last move by row and column, until a line feed or clear. */
+  #placed: PlacedCursor | undefined;
+  /**
+   * ConPTY asked where the cursor is, as newer versions do when a program wants
+   * to know after a resize. It then moves the cursor to the answer by row and
+   * column itself, whatever moves the program makes.
+   */
+  #asked = false;
+  #cleared: ClearedRows | undefined;
   readonly #sizes: (readonly [columns: number, rows: number])[] = [];
 
   /**
@@ -790,14 +1125,158 @@ export class ConPtyReflow {
     this.#active = value;
     this.#forget();
     if (value) {
-      this.#writeListener = this.terminal.onWriteParsed(() => {
-        ++this.#writes;
-      });
+      this.#listeners = this.#listen();
     } else {
-      this.#writeListener?.dispose();
-      this.#writeListener = void 0;
+      this.#listeners.forEach((listener) => {
+        listener.dispose();
+      });
+      this.#listeners = [];
+      this.#placed = void 0;
+      this.#asked = false;
       this.#sizes.length = 0;
     }
+  }
+
+  #listen(): readonly IDisposable[] {
+    const { terminal } = this,
+      { parser } = terminal;
+    return [
+      terminal.onWriteParsed(() => {
+        ++this.#writes;
+      }),
+      terminal.onLineFeed(() => {
+        const { buffer } = terminal;
+        if (buffer.active === buffer.normal) {
+          this.#placed = void 0;
+          this.#cleared = void 0;
+        }
+      }),
+      parser.registerCsiHandler({ final: "n" }, ([report]) => {
+        this.#asked = report === 6;
+        return false;
+      }),
+      parser.registerCsiHandler({ final: "H" }, ([row, column]) => {
+        const { cols, rows } = terminal,
+          { active, normal } = terminal.buffer;
+        this.#rejoinCleared();
+        if (!this.#asked && active === normal) {
+          const x = moveTarget(column, cols),
+            y = moveTarget(row, rows),
+            place = this.#placeInLine(x, y),
+            { cells, line } = place,
+            last = this.#placed,
+            same = last?.line === line ? last : void 0,
+            start = Math.min(same?.start ?? cells, cells);
+          this.#placed = {
+            ...place,
+            edited:
+              start > 0 &&
+              (same?.edited ??
+                (x === Math.min(normal.cursorX, cols - 1) &&
+                  y === normal.cursorY)),
+            // PowerShell does not hide it again for a cursor key.
+            hidden:
+              cursorHidden(terminal) ||
+              this.#placedCursor(normal)?.hidden === true,
+            start,
+            typed: cells > start,
+          };
+        }
+        this.#asked = false;
+        return false;
+      }),
+      ...["J", "K"].map((final) =>
+        parser.registerCsiHandler({ final }, ([mode]) => {
+          const { active, normal } = terminal.buffer;
+          if (active === normal) {
+            this.#cleared =
+              mode === 0 ? this.#rowsToClear(final === "J") : void 0;
+            // A line that is cleared from its start on is a new one.
+            if (
+              mode === 2 ||
+              (mode === 0 &&
+                this.#placed &&
+                normal.cursorX === 0 &&
+                this.#placeInLine(0, normal.cursorY).cells === 0)
+            ) {
+              this.#placed = void 0;
+            }
+          }
+          return false;
+        }),
+      ),
+      // `cmd.exe` leaves a row it cleared with this move or the one above.
+      parser.registerCsiHandler({ final: "E" }, () => {
+        this.#rejoinCleared();
+        return false;
+      }),
+    ];
+  }
+
+  /**
+   * The rows that an erase from the cursor on takes out of their line here, but
+   * not in ConPTY: the cursor's when it is at the start of one, and with
+   * `below` the ones after it in its line. A host that repaints writes its
+   * lines again anyway.
+   */
+  #rowsToClear(below: boolean): ClearedRows | undefined {
+    const { repaints, terminal } = this,
+      { cursorX, cursorY } = terminal.buffer.normal;
+    if (repaints || (cursorX > 0 && !below) || !this.correcting) {
+      return void 0;
+    }
+    const row = this.#screenRow(cursorY),
+      rows: XtermLine[] = [];
+    // ConPTY's top row starts a line.
+    if (row?.isWrapped === true && cursorX === 0 && cursorY > 0) {
+      rows.push(row);
+    }
+    for (let y = cursorY + 1; below && y < terminal.rows; ++y) {
+      const next = this.#screenRow(y);
+      if (next?.isWrapped !== true) {
+        break;
+      }
+      rows.push(next);
+    }
+    return row && rows.length > 0 ? { row, rows } : void 0;
+  }
+
+  /** Put the rows that were just cleared back in their line, as in ConPTY. */
+  #rejoinCleared(): void {
+    const cleared = this.#cleared;
+    this.#cleared = void 0;
+    if (
+      !cleared ||
+      cleared.row !== this.#screenRow(this.terminal.buffer.normal.cursorY)
+    ) {
+      return;
+    }
+    for (const row of cleared.rows) {
+      if (!isEmptyLine(row)) {
+        break;
+      }
+      row.isWrapped = true;
+    }
+  }
+
+  /** A row of the normal screen as xterm.js's buffer holds it. */
+  #screenRow(y: number): XtermLine | undefined {
+    const buffer = bufferService(this.terminal)?.buffers.normal,
+      line = isXtermBuffer(buffer)
+        ? buffer.lines.get(buffer.ybase + y)
+        : void 0;
+    return isXtermLine(line) ? line : void 0;
+  }
+
+  /** The place of a cell of the normal screen in its line. */
+  #placeInLine(x: number, y: number): LinePlace {
+    const { normal } = this.terminal.buffer,
+      // Not further up: one line can fill the whole scrollback.
+      lineRows = lineRowsAbove(normal, y, normal.baseY);
+    return {
+      cells: lineRows * this.terminal.cols + x,
+      line: this.#screenRow(y - lineRows),
+    };
   }
 
   /** Whether {@link resize} corrects the cursor row now. */
@@ -813,6 +1292,39 @@ export class ConPtyReflow {
   /** Forget the model, for when ConPTY may not have taken a size. */
   public invalidate(): void {
     this.#forget();
+  }
+
+  /**
+   * Save the terminal while no row that starts with an empty cell, or that comes
+   * after a blank one, is part of the line above it. The serialize addon cannot
+   * save such a row: it leaves a `-` on the screen or loses the row.
+   */
+  public withoutJoinedBlankRows<T>(save: () => T): T {
+    const { terminal } = this,
+      buffer = bufferService(terminal)?.buffers.normal,
+      joined: XtermLine[] = [];
+    if (isXtermBuffer(buffer) && xtermReflowsForConPty(terminal)) {
+      const { lines } = buffer;
+      for (let y = 1; y < lines.length; ++y) {
+        const line = lines.get(y);
+        if (
+          property(line, "isWrapped") === true &&
+          (terminal.buffer.normal.getLine(y)?.getCell(0)?.getChars() === "" ||
+            isBlankLine(lines.get(y - 1))) &&
+          isXtermLine(line)
+        ) {
+          line.isWrapped = false;
+          joined.push(line);
+        }
+      }
+    }
+    try {
+      return save();
+    } finally {
+      joined.forEach((line) => {
+        line.isWrapped = true;
+      });
+    }
   }
 
   /** Resize the terminal and move its viewport to ConPTY's cursor row. */
@@ -838,22 +1350,96 @@ export class ConPtyReflow {
       terminal.resize(columns, rows);
       return unchanged;
     }
-    const before = this.#conPtyScreen(service.buffers.normal, buffer.normal),
-      { cut, screen: after } = reflowScreen(before, columns, rows),
+    const { normal } = service.buffers,
+      options = xtermOptions(terminal),
+      before = this.#conPtyScreen(normal, buffer.normal),
+      placed = this.#placedCursor(buffer.normal),
+      // PowerShell hides the cursor to write its line. The console host's own
+      // line editor, as at `cmd.exe`'s prompt, does not: during a resize, its
+      // cursor stands at the start of the input. Behind typed text, it needs no
+      // cell then. A host that repaints writes for both in the same way.
+      from =
+        placed?.typed === true && !placed.hidden && !this.repaints
+          ? cursorOnText(before)
+          : before,
+      { cut, lineRows, screen: after } = reflowScreen(from, columns, rows),
+      cursorX = after.cursorX + (from === before ? 0 : 1),
+      // ConPTY can have dropped every row of the line but the cursor's.
+      wraps = lineRows > 0 || cursorLineWraps(before) || cursorLineWraps(after);
+    let below: TextBelowCursor | undefined,
+      joins = false,
+      lineStart: number | undefined;
+    if (
+      options &&
+      isXtermBuffer(normal) &&
+      !cut &&
+      // A host that repaints shows the line by its own rows in any case.
+      (placed || this.repaints) &&
+      wraps &&
+      lineRowsAbove(buffer.normal, buffer.normal.cursorY) ===
+        conPtyLineRowsAboveCursor(before)
+    ) {
+      if (!this.repaints) {
+        trimRowsBelow(buffer.normal, normal);
+      }
+      lineStart = resizeWithCursorLine(
+        terminal,
+        normal,
+        options,
+        columns,
+        rows,
+        from === before,
+      );
+    } else {
+      if (
+        placed &&
+        !cut &&
+        // Rows could come back from the scrollback for the blank ones, and a
+        // host that repaints would write over them.
+        !this.repaints &&
+        isXtermBuffer(normal) &&
+        blankBelowCursor(buffer.normal)
+      ) {
+        trimRowsBelow(buffer.normal, normal);
+        // A line that wraps does not have ConPTY's rows here, nor do those below.
+        joins = !wraps;
+      }
       below = textBelowCursor(buffer.normal);
-    terminal.resize(columns, rows);
-    const normal = service.buffers.normal;
+      terminal.resize(columns, rows);
+    }
+    if (isXtermBuffer(normal)) {
+      // Without a scrollback, xterm.js can put the screen past the last row.
+      normal.ybase = clamp(normal.lines.length - rows, 0, normal.ybase);
+      normal.ydisp = Math.min(normal.ydisp, normal.ybase);
+    }
     let guarded = 0,
       shifted = 0;
     // Where ConPTY dropped text below its cursor, the terminal cannot show
     // ConPTY's rows: its rows stay as xterm.js put them.
     if (!cut && isXtermBuffer(normal) && service.buffers.active === normal) {
-      const cursorY = below && cursorRowAbove(buffer.normal, below);
-      if (cursorY !== void 0 && cursorY >= 0 && cursorY < rows) {
-        // Back on its text: the rows xterm.js reflowed below it moved it.
-        normal.y = cursorY;
+      if (lineStart !== void 0) {
+        // xterm.js reflowed the line as ConPTY did, but not the cursor on it.
+        // Without its start, the line fills both screens from the top.
+        normal.x = cursorX;
+        normal.y =
+          lineStart < 0 ? after.cursorY : lineStart + lineRows - normal.ybase;
+      } else {
+        const cursorY = below && cursorRowAbove(buffer.normal, below);
+        if (cursorY !== void 0 && cursorY >= 0 && cursorY < rows) {
+          // Back on its text: the rows xterm.js reflowed below it moved it.
+          normal.y = cursorY;
+        }
       }
       shifted = shiftViewport(service, normal, rows, normal.y - after.cursorY);
+      // It can be above the screen when there are no blank rows to give up.
+      normal.y = clamp(normal.y, 0, rows - 1);
+      if (
+        !this.repaints &&
+        (lineStart !== void 0 || joins) &&
+        normal.y === after.cursorY
+      ) {
+        joinBlankRows(buffer.normal, normal, after);
+      }
       if (this.repaints) {
         guarded = topLineMismatch(
           after,
@@ -870,10 +1456,19 @@ export class ConPtyReflow {
         }
       }
     }
+    // The cursor is on the same text: the next resize goes by the same move.
+    this.#placed =
+      placed && !cut
+        ? {
+            ...placed,
+            ...this.#placeInLine(buffer.normal.cursorX, buffer.normal.cursorY),
+            start: Infinity,
+          }
+        : void 0;
     this.#forget();
     this.#carried = {
       buffer: normal,
-      screen: after,
+      screen: { ...after, cursorX },
       shown: readConPtyScreen(buffer.normal, columns, rows),
       top: terminal.registerMarker(-buffer.normal.cursorY),
       writes: this.#writes,
@@ -917,9 +1512,29 @@ export class ConPtyReflow {
     return readConPtyScreen(buffer, terminal.cols, terminal.rows);
   }
 
+  /**
+   * The last move by row and column, if the cursor still stands there, or if it
+   * stands behind the prompt of a line that is edited with such moves:
+   * `cmd.exe` writes the line that Tab completes without another move.
+   */
+  #placedCursor({ cursorX, cursorY }: IBuffer): PlacedCursor | undefined {
+    const placed = this.#placed,
+      { cells, line } = this.#placeInLine(cursorX, cursorY);
+    if (!placed || placed.line !== line) {
+      return void 0;
+    }
+    if (placed.cells === cells) {
+      return placed;
+    }
+    return placed.edited && cells > placed.start
+      ? { ...placed, typed: true }
+      : void 0;
+  }
+
   #forget(): void {
     this.#carried?.top.dispose();
     this.#carried = void 0;
+    this.#cleared = void 0;
   }
 
   public dispose(): void {
