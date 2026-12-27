@@ -1,4 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { ChildProcess } from "node:child_process";
+import { Readable } from "node:stream";
+import type { Platform } from "@polyipseity/obsidian-plugin-library";
+import { type Mock, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   SANITIZED_ENV_KEYS,
   SANITIZED_ENV_PREFIXES,
@@ -12,8 +15,19 @@ import {
   parseWindowsRegistryPath,
 } from "../../../src/terminal/environment.js";
 
-const discovery = vi.hoisted(() => ({
+/** The system as `environment.ts` sees it. */
+interface Discovery {
+  platform: Platform.All;
+  readonly readFile: Mock<(path: string, encoding: string) => Promise<string>>;
+  readonly spawn: Mock<
+    (command: string, args: readonly string[]) => ChildProcess
+  >;
+}
+
+const discovery = vi.hoisted((): Discovery => ({
+  platform: "linux",
   readFile: vi.fn(),
+  spawn: vi.fn(),
 }));
 
 vi.mock("@polyipseity/obsidian-plugin-library", async (importOriginal) => {
@@ -23,8 +37,14 @@ vi.mock("@polyipseity/obsidian-plugin-library", async (importOriginal) => {
     >();
   return {
     ...actual,
-    Platform: { ...actual.Platform, CURRENT: "linux" },
+    Platform: {
+      ...actual.Platform,
+      get CURRENT() {
+        return discovery.platform;
+      },
+    },
     dynamicRequire: vi.fn((_bundle: unknown, name: string) => {
+      if (name === "node:child_process") return { spawn: discovery.spawn };
       if (name === "node:fs/promises") return { readFile: discovery.readFile };
       if (name === "node:process") return { env: {} };
       return {};
@@ -32,14 +52,23 @@ vi.mock("@polyipseity/obsidian-plugin-library", async (importOriginal) => {
   };
 });
 
-vi.mock("../../../src/utils.js", () => ({
-  spawnPromise: vi.fn().mockRejectedValue(new Error("getconf unavailable")),
-}));
+/** A program that prints `output` and exits. */
+function printing(output: string): ChildProcess {
+  const child = new ChildProcess();
+  child.stdout = Readable.from([output]);
+  child.stdout.once("end", () => child.emit("close", 0));
+  setTimeout(() => child.emit("spawn"), 0);
+  return child;
+}
 
 beforeEach(() => {
+  discovery.platform = "linux";
   discovery.readFile
     .mockReset()
     .mockResolvedValue('PATH="/usr/local/bin:/usr/bin"');
+  discovery.spawn.mockReset().mockImplementation((command) => {
+    throw new Error(`${command} unavailable`);
+  });
   invalidateSystemPath();
 });
 
@@ -398,25 +427,121 @@ describe("applyEnv fixed option", () => {
 });
 
 describe("applyEnv system PATH order", () => {
-  it("restores canonical order when inherited PATH has the same entries", async () => {
-    const result = await applyEnv({
-      base: { PATH: "/usr/bin:/usr/local/bin" },
+  /** Makes macOS or Windows report its system `PATH`. */
+  function report(platform: "darwin" | "win32"): void {
+    discovery.platform = platform;
+    discovery.spawn.mockImplementation((command, args) => {
+      if (command === "/usr/libexec/path_helper") {
+        return printing('PATH="/usr/local/bin:/usr/bin"; export PATH;\n');
+      }
+      return printing(
+        args.includes("HKCU\\Environment")
+          ? "    Path    REG_SZ    C:\\Tools\r\n"
+          : "    Path    REG_EXPAND_SZ    C:\\Windows\\System32\r\n",
+      );
     });
-    expect(result["PATH"]).toBe("/usr/local/bin:/usr/bin");
-  });
+  }
 
-  it("appends unique inherited entries after the canonical system entries", async () => {
-    const result = await applyEnv({
-      base: { PATH: "/custom/bin:/usr/bin:/usr/local/bin:/custom/bin" },
-    });
-    expect(result["PATH"]).toBe("/usr/local/bin:/usr/bin:/custom/bin");
-  });
+  it.each([
+    [
+      "darwin",
+      "in another order",
+      { PATH: "/usr/bin:/usr/local/bin" },
+      { PATH: "/usr/local/bin:/usr/bin" },
+    ],
+    [
+      "darwin",
+      "behind other folders",
+      { PATH: "/custom/bin:/usr/bin:/usr/local/bin:/custom/bin" },
+      { PATH: "/usr/local/bin:/usr/bin:/custom/bin" },
+    ],
+    [
+      "darwin",
+      "in part, with another folder twice",
+      { PATH: "/custom/bin:/custom/bin:/usr/bin" },
+      { PATH: "/usr/local/bin:/usr/bin:/custom/bin" },
+    ],
+    [
+      "win32",
+      "in another order",
+      { Path: "c:\\tools;C:\\Windows\\System32" },
+      { Path: "C:\\Windows\\System32;C:\\Tools" },
+    ],
+    [
+      "win32",
+      "behind other folders",
+      { Path: "C:\\Own;C:\\Tools;C:\\Windows\\System32;C:\\Own" },
+      { Path: "C:\\Windows\\System32;C:\\Tools;C:\\Own" },
+    ],
+    [
+      "win32",
+      "in part, with another folder twice",
+      { Path: "C:\\Own;C:\\Own;C:\\Tools" },
+      { Path: "C:\\Windows\\System32;C:\\Tools;C:\\Own" },
+    ],
+  ] as const)(
+    "puts the system folders first on %s when PATH has them %s",
+    async (platform, _where, base, expected) => {
+      report(platform);
+      expect(await applyEnv({ base })).toMatchObject(expected);
+    },
+  );
 
-  it("keeps an already canonical PATH", async () => {
-    const result = await applyEnv({
-      base: { PATH: "/usr/local/bin:/usr/bin" },
+  // Linux keeps the rule of 3.30.1, so these cases pass with that version too.
+  describe("on Linux", () => {
+    it.each([
+      [
+        "the user's folder first",
+        "/home/me/.local/bin:/usr/local/bin:/usr/bin",
+      ],
+      [
+        "a system folder twice, as on Ubuntu",
+        "/home/me/.local/bin:/usr/local/bin:/usr/bin:/usr/bin",
+      ],
+      ["the system folders in another order", "/usr/bin:/usr/local/bin"],
+      ["an empty entry", "/usr/bin::/usr/local/bin:"],
+      [
+        "a folder twice and a system folder missing",
+        "/home/me/.local/bin:/usr/bin:/usr/bin",
+      ],
+    ])("keeps the inherited PATH with %s", async (_what, inherited) => {
+      const result = await applyEnv({ base: { PATH: inherited } });
+      expect(result["PATH"]).toBe(inherited);
     });
-    expect(result["PATH"]).toBe("/usr/local/bin:/usr/bin");
+
+    it("puts the system folders first when it adds a missing one", async () => {
+      const result = await applyEnv({
+        base: { PATH: "/home/me/.local/bin:/usr/bin" },
+      });
+      expect(result["PATH"]).toBe(
+        "/usr/local/bin:/usr/bin:/home/me/.local/bin",
+      );
+    });
+
+    it("puts the system folders first when the system lists one twice", async () => {
+      discovery.readFile.mockResolvedValue(
+        "PATH=/usr/local/bin:/usr/bin:/usr/bin",
+      );
+      const result = await applyEnv({
+        base: { PATH: "/home/me/.local/bin:/usr/bin:/usr/local/bin" },
+      });
+      expect(result["PATH"]).toBe(
+        "/usr/local/bin:/usr/bin:/usr/bin:/home/me/.local/bin",
+      );
+    });
+
+    it("asks getconf when /etc/environment has no PATH", async () => {
+      discovery.readFile.mockResolvedValue("");
+      discovery.spawn.mockImplementation(() => printing("/bin:/usr/bin\n"));
+      const inherited = "/home/me/.local/bin:/usr/local/bin:/usr/bin:/bin";
+      expect((await applyEnv({ base: {} }))["PATH"]).toBe("/bin:/usr/bin");
+      expect((await applyEnv({ base: { PATH: inherited } }))["PATH"]).toBe(
+        inherited,
+      );
+      expect(
+        discovery.spawn.mock.calls.map(([command, args]) => [command, ...args]),
+      ).toEqual([["getconf", "PATH"]]);
+    });
   });
 
   it("adds system entries when inherited PATH is absent", async () => {
@@ -429,6 +554,17 @@ describe("applyEnv system PATH order", () => {
     async (content) => {
       discovery.readFile.mockResolvedValue(content);
       const inherited = ":/custom/bin:/custom/bin:";
+      const result = await applyEnv({ base: { PATH: inherited } });
+      expect(result["PATH"]).toBe(inherited);
+    },
+  );
+
+  it.each(["darwin", "win32"] as const)(
+    "preserves inherited PATH when discovery fails on %s",
+    async (platform) => {
+      discovery.platform = platform;
+      const inherited =
+        platform === "win32" ? ";C:\\Own;C:\\Own;" : ":/own:/own:";
       const result = await applyEnv({ base: { PATH: inherited } });
       expect(result["PATH"]).toBe(inherited);
     },

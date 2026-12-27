@@ -143,7 +143,8 @@ export function mergePathEntries(
  *  invalidates it, using it as the base for the PTY environment and appending
  *  any unique inherited entries.
  *  This ensures the canonical ordering (e.g. /usr/local/bin before /usr/bin
- *  on macOS) is respected.
+ *  on macOS) is respected.  Linux mostly keeps the inherited order instead
+ *  (see `sanitizeEnv`).
  *
  *  - macOS:   /usr/libexec/path_helper -s  (reads /etc/paths + /etc/paths.d/*)
  *  - Linux:   reads /etc/environment (the PAM default)
@@ -334,6 +335,14 @@ async function sanitizeEnv(
   // inherited entries.  This ensures correct ordering (/usr/local/bin
   // before /usr/bin on macOS) is preserved from path_helper, rather than
   // letting the GUI app's accidental launch-time order take priority.
+  //
+  // On Linux that order is no accident: Obsidian inherits the PATH of the
+  // user's session, where the user's own folders often come first on purpose.
+  // Ubuntu's ~/.profile puts ~/.local/bin in front, so that a program there
+  // wins over the system's.  Linux therefore keeps the rule of 3.30.1 and
+  // older: replace the PATH only if merging makes it longer.  The rule is
+  // crude, as an entry listed twice can hide a missing system entry.  But a
+  // stricter one would move the user's folders behind the system's more often.
   const isWin = Platform.CURRENT === "win32";
   const sep = isWin ? ";" : ":";
   const pathKey = isWin ? pathEnvKey(env) : "PATH";
@@ -341,7 +350,11 @@ async function sanitizeEnv(
   const entries = currentPath.split(sep).filter(Boolean);
   const systemEntries = await getSystemPath();
   const merged = mergePathEntries(systemEntries, entries, isWin);
-  if (systemEntries.length > 0) {
+  if (
+    Platform.CURRENT === "linux"
+      ? merged.length > entries.length
+      : systemEntries.length > 0
+  ) {
     env[pathKey] = merged.join(sep);
   }
   return env;
