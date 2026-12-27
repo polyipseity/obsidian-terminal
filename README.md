@@ -194,7 +194,7 @@ Features that are not finished are listed under `Experimental`, the last section
 - Each row says what the feature does, what the known risk is, and where to send feedback.
 - To try a feature, turn on its toggle. To stop, turn it off. The plugin then behaves as it did before, and nothing you stored is lost. A change applies at once unless the row says it needs new terminals or a restart.
 - An experimental feature may change or be removed in a later version. When one becomes a regular feature, its toggle leaves the section and the changelog says so.
-- The choice is stored with the other plugin settings, so it follows the vault to every device that syncs them. A device that still runs an older version turns the feature off again and resets its options when it saves its settings, because that version drops settings it does not know.
+- The choice is stored with the other plugin settings, so it follows the vault to every device that syncs them. A device that still runs an older version turns the feature off again and resets its options when it saves its settings, because that version drops settings it does not know. When it starts after a newer device saved the settings with the feature on, it also logs "Malformed data", keeps a recovery copy and highlights `Recover`. Update every device that shares the vault.
 
 ### Miscellaneous
 
